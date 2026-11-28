@@ -44,8 +44,8 @@ fn has_lanes(leaf1_ecx: u32, leaf7_ebx: u32, xcr0: u64) -> bool {
 /// Asks the CPU whether it has the lanes. The standard library's detection
 /// is not there for a build without it.
 fn ask() -> bool {
-    // An SGX enclave cannot ask.
-    if cfg!(target_env = "sgx") {
+    // Neither an SGX enclave nor a program that Miri runs can ask.
+    if cfg!(any(target_env = "sgx", miri)) {
         return false;
     }
     let leaf1 = __cpuid(1);

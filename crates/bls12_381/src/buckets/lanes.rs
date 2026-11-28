@@ -71,6 +71,14 @@ pub static BLOCK_OVERRIDE: core::sync::atomic::AtomicUsize =
 /// Fork only: whether to add every pair by itself, whatever the CPU has.
 pub static LANES_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Fork only: how many levels the lanes have added.
+pub static LEVELS_IN_LANES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Fork only: how many levels the lanes were asked for and handed back.
+pub static LEVELS_HANDED_BACK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 /// Converts a little-endian 384-bit integer to radix `2^52`.
 const fn to_radix52(x: &[u64; 6]) -> Limbs {
     let mut out = [0u64; LIMBS];
@@ -244,8 +252,8 @@ fn residue_below_5p<V: Lanes>(lanes: &V) -> V {
 /// after.
 ///
 /// Returns `false`, with nothing changed, if the two points of some pair have
-/// the same `x`. Such a pair is a doubling, or it cancels, and the caller
-/// knows what to do with either.
+/// the same `x`. Such a pair is a doubling, or it cancels: the caller takes
+/// it out of its bucket and asks again.
 ///
 /// # The shared inversion
 ///
@@ -463,7 +471,13 @@ pub(crate) fn add_pairs_of_fp(
     #[cfg(target_arch = "x86_64")]
     {
         let scratch = &mut scratch.avx512ifma;
-        super::avx512ifma::add_pairs_if_available(points, starts, lens, scratch)
+        let added = super::avx512ifma::add_pairs_if_available(points, starts, lens, scratch);
+        if added {
+            LEVELS_IN_LANES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        } else if super::avx512ifma::Cpu::detect().is_some() {
+            LEVELS_HANDED_BACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        added
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

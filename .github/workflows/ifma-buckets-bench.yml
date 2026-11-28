@@ -3,30 +3,42 @@ name: Bucket sums in lanes (fork only)
 # Times the `sapling-spend-prove` benchmark of zakura-sapling-crypto at two
 # revisions on GitHub-hosted runners: a control and a candidate. This is
 # tooling for the fork the changes are developed in, not part of any change.
-# The branch that carries it is `main`, then the window-size change, then the
-# signed-digit change, then the affine bucket sums and their tests, then the
-# bucket sums of G1 in the lanes of AVX-512 IFMA, then this commit. It makes
-# two comparisons:
 #
-# - `step`: the lanes against the commit below them;
-# - `stack`: the lanes against `main`, so all four changes together.
+# The changes are one branch: `main`, then the window-size change, then the
+# signed-digit change, then the affine bucket sums and their tests, then the
+# bucket sums of G1 in the lanes of AVX-512 IFMA, then a correction for Miri
+# that leaves the compiled code as it was, then the setting aside of pairs
+# whose points share an `x`. This commit has two parents: the tooling of the
+# first run, and the last of those changes, which is the candidate. Its tree
+# is the candidate's with the tooling added. It makes three comparisons:
+#
+# - `aside`: the candidate against the commit below it;
+# - `lanes`: the candidate against the affine bucket sums, so the lanes and
+#   the setting aside together;
+# - `stack`: the candidate against `main`, so every change together.
 #
 # Each job builds both revisions on its own machine and runs the two
 # executables in the order control, candidate, candidate, control, so a
 # machine is only ever compared with itself. Hosted runners are a mix of CPU
 # models and only some have AVX-512 IFMA, so the job runs several times;
 # `.github/scripts/abba.py` documents the protocol and writes every sample.
-# A machine without the lanes should show no change for `step`.
+# A machine without the lanes should show no change for `aside` or `lanes`.
 #
 # Each job first runs the candidate's bucket tests on its own CPU, and after
 # measuring times the multiexp at every window size around the one it
 # chooses, with `crates/bellman/benches/multiexp_windows.rs`, and the bucket
 # sums by themselves, with `crates/bls12_381/benches/buckets.rs`.
 #
+# The `proof-bytes` jobs make three proofs from fixed randomness at `main` and
+# at the candidate, and require the bytes of both to be the bytes that `main`
+# printed on another machine, so that proofs made in lanes are shown to be the
+# proofs made without them.
+#
 # The `emulated` job runs the same tests under Intel SDE as a CPU that has the
 # lanes and as one that does not, so that their result does not depend on
 # which machines were drawn. The `defects` jobs then require the tests to
-# fail on each of a set of deliberate defects in the AVX-512 code.
+# fail on each of a set of deliberate defects: those in the AVX-512 code under
+# the emulator, and the others on the machine itself.
 
 on:
   push:
@@ -44,7 +56,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
-  CANDIDATE: HEAD~1
+  CANDIDATE: HEAD^2
   PACKAGE: zakura-sapling-crypto
   BENCH: circuit
   # Rounds of control, candidate, candidate, control. A process with one
@@ -52,6 +64,9 @@ env:
   # it measures anything, so that arm gets one round.
   ROUNDS_ONE_THREAD: 1
   ROUNDS_ALL_THREADS: 2
+  # Of the three proofs that `.github/scripts/proof_bytes.rs` prints: what
+  # `main` printed on an Apple M1 Max.
+  PROOFS_SHA256: 9114f2b4b255b350e989c43eea6de88a26b13ee299c92f8e52868e1fae82c22f
   SDE_URL: https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz
   SDE_SHA256: f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0
 
@@ -64,27 +79,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        comparison: [step, stack]
+        comparison: [aside, lanes, stack]
         runner: [ubuntu-latest]
         sample: [1, 2, 3, 4, 5, 6]
         include:
-          - { comparison: step, runner: ubuntu-latest, sample: 7 }
-          - { comparison: step, runner: ubuntu-latest, sample: 8 }
-          - { comparison: step, runner: ubuntu-24.04-arm, sample: 1 }
-          - { comparison: step, runner: ubuntu-24.04-arm, sample: 2 }
+          - { comparison: aside, runner: ubuntu-latest, sample: 7 }
+          - { comparison: aside, runner: ubuntu-latest, sample: 8 }
+          - { comparison: aside, runner: ubuntu-24.04-arm, sample: 1 }
+          - { comparison: aside, runner: ubuntu-24.04-arm, sample: 2 }
+          - { comparison: lanes, runner: ubuntu-24.04-arm, sample: 1 }
           - { comparison: stack, runner: ubuntu-24.04-arm, sample: 1 }
     env:
       RUNNER_LABEL: ${{ matrix.runner }}
       SAMPLE: ${{ matrix.sample }}
-      # The commit below the candidate, or `main`.
-      CONTROL: ${{ matrix.comparison == 'step' && 'HEAD~2' || 'HEAD~6' }}
+      # The commit below the candidate, the tests of the affine bucket sums,
+      # or `main`.
+      CONTROL: ${{ matrix.comparison == 'aside' && 'HEAD^2~1' || matrix.comparison == 'lanes' && 'HEAD^2~3' || 'HEAD^2~7' }}
       COMPARISON: ${{ matrix.comparison }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # `main`, the five commits of the changes and this tooling.
-          fetch-depth: 7
+          # This commit, the seven commits of the changes and `main`, with
+          # room to spare.
+          fetch-depth: 12
 
       - name: Describe the machine and the two revisions
         id: cpu
@@ -101,6 +119,7 @@ jobs:
           {
             echo "control $(git log -1 --format='%H %s' "$CONTROL")"
             echo "candidate $(git log -1 --format='%H %s' "$CANDIDATE")"
+            echo "tooling $(git log -1 --format='%H %s' HEAD)"
           } | tee results/revisions.txt
           git diff --stat "$CONTROL" "$CANDIDATE" | tee results/diffstat.txt
           echo "### ${COMPARISON} on ${RUNNER_LABEL} sample ${SAMPLE}: ${model}, $(cat results/nproc.txt) threads, AVX-512 IFMA: ${ifma}" >> "$GITHUB_STEP_SUMMARY"
@@ -191,6 +210,59 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: abba-${{ matrix.comparison }}-${{ matrix.runner }}-sample-${{ matrix.sample }}
+          path: results
+          if-no-files-found: error
+
+  proof-bytes:
+    name: The same proofs on ${{ matrix.runner }} sample ${{ matrix.sample }}
+    if: github.repository != 'zakura-core/common'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest]
+        sample: [1, 2, 3, 4]
+        include:
+          - { runner: ubuntu-24.04-arm, sample: 1 }
+    env:
+      RUNNER_LABEL: ${{ matrix.runner }}
+      SAMPLE: ${{ matrix.sample }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 12
+
+      - name: Describe the machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          lscpu | tee results/lscpu.txt
+          model="$(sed -n 's/^Model name:[[:space:]]*//p' results/lscpu.txt | head -n1)"
+          if grep -qw avx512ifma /proc/cpuinfo; then ifma=true; else ifma=false; fi
+          echo "${ifma}" > results/avx512ifma.txt
+          rustup toolchain install --no-self-update || rustup show
+          rustc -Vv | tee results/rustc.txt
+          echo "### The same proofs on ${RUNNER_LABEL} sample ${SAMPLE}: ${model}, AVX-512 IFMA: ${ifma}" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=proofs on ${RUNNER_LABEL} sample ${SAMPLE}::${model}, AVX-512 IFMA: ${ifma}"
+
+      - name: Make three proofs at `main` and at the candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/proof_bytes.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proof-bytes" \
+            "$GITHUB_WORKSPACE/.github/scripts/proof_bytes.rs" "$GITHUB_WORKSPACE/results" 'HEAD^2~7' "$CANDIDATE" \
+            | tee results/proof-bytes.txt
+          sed 's/^/    /' results/proof-bytes.txt >> "$GITHUB_STEP_SUMMARY"
+          test "$(grep -c ": 3 proofs, SHA-256 ${PROOFS_SHA256}\$" results/proof-bytes.txt)" = 2
+
+      - name: Upload the proofs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proof-bytes-${{ matrix.runner }}-sample-${{ matrix.sample }}
           path: results
           if-no-files-found: error
 
@@ -293,7 +365,60 @@ jobs:
           path: results
           if-no-files-found: error
 
-  # The tests passing says little unless they would fail on a defect.
+  # The tests passing says little unless they would fail on a defect. These
+  # are the defects that any machine catches: those of the level that the
+  # lanes add, which the tests also run in a model of the kernel, and those of
+  # the sorting, of one pair at a time and of the pairs that are set aside.
+  defects-anywhere:
+    name: Deliberate defects, group ${{ matrix.group }}
+    if: github.repository != 'zakura-core/common'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [portable, halving]
+    env:
+      GROUP: ${{ matrix.group }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update || rustup show
+          rustc -Vv
+          lscpu | sed -n 's/^Model name:[[:space:]]*//p'
+          mkdir -p results
+
+      - name: Check that the tests fail on each defect
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
+          python3 .github/scripts/ifma_buckets_mutants.py check "$RUNNER_TEMP/candidate"
+          status=0
+          python3 .github/scripts/ifma_buckets_mutants.py run "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/target" "${GROUP}" \
+            --seconds 180 | tee "results/defects-${GROUP}.txt" || status=$?
+          {
+            echo "### Deliberate defects, group ${GROUP}"
+            echo
+            sed 's/^/- /' "results/defects-${GROUP}.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "${status}"
+
+      - name: Upload the outcome
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: defects-${{ matrix.group }}
+          path: results
+          if-no-files-found: error
+
   defects:
     name: Deliberate defects in the AVX-512 code, part ${{ matrix.part }} of 4
     if: github.repository != 'zakura-core/common'

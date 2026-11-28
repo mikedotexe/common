@@ -94,16 +94,16 @@ fn fastest_window(timings: &[Timing]) -> Option<(u32, f64)> {
         .min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-/// Distinct points: a random one plus each multiple of another.
+/// Points that have nothing to do with one another.
+///
+/// Multiples of one point at even steps will not do. With signed digits a
+/// bucket adds some of them and subtracts others, and the difference of two
+/// of them depends only on how far apart they are, so the sums of two pairs
+/// are the same point, or each other's negatives, whenever the pairs are as
+/// far apart. The lanes hand back a level in which two points share an `x`,
+/// which the bases of a proof seldom do.
 fn bases<G: PrimeCurve>(count: usize, rng: &mut XorShiftRng) -> Vec<G::Affine> {
-    let step = G::random(&mut *rng);
-    let mut point = G::random(&mut *rng);
-    let points: Vec<G> = (0..count)
-        .map(|_| {
-            point += step;
-            point
-        })
-        .collect();
+    let points: Vec<G> = (0..count).map(|_| G::random(&mut *rng)).collect();
     let mut affine = vec![G::Affine::identity(); count];
     G::batch_normalize(&points, &mut affine);
     affine
@@ -418,7 +418,7 @@ fn main() {
     let mut json = String::new();
     write!(
         json,
-        "{{\"cpu\": {cpu:?}, \"lanes\": {lanes}, \"repetitions\": {repetitions}, \"shapes\": ["
+        "{{\"cpu\": {cpu:?}, \"lanes\": {lanes}, \"bases\": \"random points\", \"repetitions\": {repetitions}, \"shapes\": ["
     )
     .unwrap();
     for (i, shape) in shapes.iter().enumerate() {

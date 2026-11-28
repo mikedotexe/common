@@ -7,9 +7,11 @@
 //!
 //! A shape is a group, a number of bases and a number of buckets: those of
 //! the windows of a Sapling spend proof, the bases whose exponent is one
-//! (a single bucket), and a small multiexp. The digits are random. Every way
-//! of summing takes turns, repetition by repetition, and must give the same
-//! buckets. The fastest repetition of each is reported.
+//! (a single bucket), and a small multiexp. The bases are random points and
+//! the digits are random. Every way of summing takes turns, repetition by
+//! repetition, and must give the same buckets. The fastest repetition of each
+//! is reported, with how many levels the lanes added and how many they were
+//! asked for and handed back.
 //!
 //! The ways differ in whether the lanes are used (they are only where the
 //! CPU has them), in how many bases are sorted at a time (0 is what the
@@ -23,8 +25,8 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bls12_381::{
-    BLOCK_OVERRIDE, CHUNK_OVERRIDE, G1Projective, G2Projective, LANES_OFF, MIN_PAIRS_OVERRIDE,
-    VARTIME_INVERSION, lanes_available,
+    BLOCK_OVERRIDE, CHUNK_OVERRIDE, G1Projective, G2Projective, LANES_OFF, LEVELS_HANDED_BACK,
+    LEVELS_IN_LANES, MIN_PAIRS_OVERRIDE, VARTIME_INVERSION, lanes_available,
 };
 use group::{Curve, CurveAffine};
 use rand_core::{Rng, SeedableRng};
@@ -75,15 +77,16 @@ impl Way {
     }
 }
 
+/// Points that have nothing to do with one another.
+///
+/// Multiples of one point at even steps will not do. With signed digits a
+/// bucket adds some of them and subtracts others, and the difference of two
+/// of them depends only on how far apart they are, so the sums of two pairs
+/// are the same point, or each other's negatives, whenever the pairs are as
+/// far apart. The lanes hand back a level in which two points share an `x`,
+/// which the bases of a proof seldom do.
 fn bases<G: Curve>(count: usize, rng: &mut XorShiftRng) -> Vec<G::Affine> {
-    let step = G::random(&mut *rng);
-    let mut point = G::random(&mut *rng);
-    let points: Vec<G> = (0..count)
-        .map(|_| {
-            point += step;
-            point
-        })
-        .collect();
+    let points: Vec<G> = (0..count).map(|_| G::random(&mut *rng)).collect();
     let mut affine = vec![G::Affine::identity(); count];
     G::batch_normalize(&points, &mut affine);
     affine
@@ -110,8 +113,10 @@ fn measure<G: Curve>(
         })
         .collect();
 
-    let run = |way: Way| -> (f64, Vec<G>) {
+    let run = |way: Way| -> (f64, Vec<G>, [usize; 2]) {
         let mut sums = vec![G::identity(); buckets];
+        LEVELS_IN_LANES.store(0, Ordering::Relaxed);
+        LEVELS_HANDED_BACK.store(0, Ordering::Relaxed);
         if let Way::Affine(way) = way {
             LANES_OFF.store(!way.lanes, Ordering::Relaxed);
             CHUNK_OVERRIDE.store(way.chunk, Ordering::Relaxed);
@@ -132,21 +137,29 @@ fn measure<G: Curve>(
             }
             Way::Affine(_) => add_to_buckets(&mut sums, &bases, &digits),
         }
-        (start.elapsed().as_secs_f64() * 1e3, sums)
+        let milliseconds = start.elapsed().as_secs_f64() * 1e3;
+        let levels = [
+            LEVELS_IN_LANES.load(Ordering::Relaxed),
+            LEVELS_HANDED_BACK.load(Ordering::Relaxed),
+        ];
+        (milliseconds, sums, levels)
     };
 
-    let (_, expected) = run(Way::OneAtATime);
+    let (_, expected, _) = run(Way::OneAtATime);
     let mut fastest = vec![f64::INFINITY; ways.len()];
+    // The levels of a way are the same in every repetition.
+    let mut levels = vec![[0; 2]; ways.len()];
     for _ in 0..repetitions {
-        for (way, fastest) in ways.iter().zip(fastest.iter_mut()) {
-            let (milliseconds, sums) = run(*way);
+        for ((way, fastest), levels) in ways.iter().zip(fastest.iter_mut()).zip(levels.iter_mut()) {
+            let (milliseconds, sums, counted) = run(*way);
             assert!(sums == expected, "{group}, {terms} bases: {}", way.name());
             *fastest = fastest.min(milliseconds);
+            *levels = counted;
         }
     }
 
     let reference = fastest[0];
-    for (way, &milliseconds) in ways.iter().zip(&fastest) {
+    for ((way, &milliseconds), [in_lanes, handed_back]) in ways.iter().zip(&fastest).zip(levels) {
         writeln!(
             report,
             "| {group} | {terms} | {buckets} | {} | {milliseconds:.3} | {:.1} | {:.3} |",
@@ -156,9 +169,15 @@ fn measure<G: Curve>(
         )
         .unwrap();
         json.push(format!(
-            "{{\"group\": {group:?}, \"bases\": {terms}, \"buckets\": {buckets}, \"way\": {:?}, \"milliseconds\": {milliseconds:.5}}}",
+            "{{\"group\": {group:?}, \"bases\": {terms}, \"buckets\": {buckets}, \"way\": {:?}, \"milliseconds\": {milliseconds:.5}, \"levels_in_lanes\": {in_lanes}, \"levels_handed_back\": {handed_back}}}",
             way.name()
         ));
+        if handed_back != 0 {
+            eprintln!(
+                "{group}, {terms} bases, {buckets} buckets, {}: the lanes handed back {handed_back} levels and added {in_lanes}",
+                way.name()
+            );
+        }
     }
     eprintln!("{group}, {terms} bases, {buckets} buckets: done");
 }
@@ -292,7 +311,7 @@ fn main() {
         std::fs::write(
             path,
             format!(
-                "{{\"lanes\": {lanes}, \"timings\": [{}]}}\n",
+                "{{\"lanes\": {lanes}, \"bases\": \"random points\", \"timings\": [{}]}}\n",
                 json.join(",\n ")
             ),
         )

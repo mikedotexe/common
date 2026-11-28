@@ -23,6 +23,8 @@ The groups:
   with, and the hook that calls the level. Any machine catches these, since the level runs in the model.
 - `kernel`: the AVX-512 IFMA instructions and the detection. Only a CPU with AVX-512 IFMA, or an emulator of
   one, runs the tests that catch these.
+- `halving`: the sorting of the bases into buckets, the level that adds one pair at a time, and the setting
+  aside of pairs whose points share an `x`. Any machine catches these.
 
 Edits that change speed and not results are not here, because no test of results can see them: how many
 batches are laid out at a time, the early return for two points with one `x` (the inversion would refuse
@@ -39,6 +41,9 @@ import sys
 LANES = "crates/bls12_381/src/buckets/lanes.rs"
 KERNEL = "crates/bls12_381/src/buckets/avx512ifma.rs"
 BUCKETS = "crates/bls12_381/src/buckets.rs"
+G1 = "crates/bls12_381/src/g1.rs"
+G2 = "crates/bls12_381/src/g2.rs"
+PAIRINGS = "crates/bls12_381/src/pairings.rs"
 
 PORTABLE = [
     # Where the pairs are, and where their sums go.
@@ -306,11 +311,178 @@ KERNEL_MUTANTS = [
      "            known = if ask() { WITHOUT } else { WITHOUT };\n"),
 ]
 
-GROUPS = {"portable": PORTABLE, "kernel": KERNEL_MUTANTS}
+# The sorting of the bases and the level that adds one pair at a time: the defects of patch 3's list that
+# still find their place, and after them those of the pairs that share an `x`.
+HALVING = [
+    ('a negative digit adds its base, not the negative', BUCKETS,
+     'points[starts[bucket]] = (x, if digit < 0 { -y } else { y });',
+     'points[starts[bucket]] = (x, y);'),
+    ('a positive digit adds the negative', BUCKETS,
+     'points[starts[bucket]] = (x, if digit < 0 { -y } else { y });',
+     'points[starts[bucket]] = (x, if digit > 0 { -y } else { y });'),
+    ('a digit selects the neighbouring bucket', BUCKETS,
+     '    (digit.unsigned_abs() as usize).checked_sub(1)\n',
+     '    (digit.unsigned_abs() as usize).checked_sub(1).map(|bucket| bucket ^ 1)\n'),
+    ('the digit zero selects the first bucket', BUCKETS,
+     '    (digit.unsigned_abs() as usize).checked_sub(1)\n',
+     '    Some((digit.unsigned_abs() as usize).saturating_sub(1))\n'),
+    ('a base at infinity is counted as a point', BUCKETS,
+     '                if base.coordinates().is_some() {\n                    *len += 1;\n                }\n',
+     '                let _ = base;\n                *len += 1;\n'),
+    ('the points kept from the chunk before are not counted', BUCKETS,
+     '        lens.copy_from_slice(&kept_lens);\n',
+     '        lens.fill(0);\n'),
+    ('the points kept from the chunk before are not laid out', BUCKETS,
+     '            for &point in kept_points.by_ref().take(len) {\n                *start -= 1;\n                points[*start] = point;\n            }\n',
+     '            for &point in kept_points.by_ref().take(len) {\n                *start -= 1;\n                let _ = point;\n            }\n'),
+    ('only one point of a bucket is kept for the next chunk', BUCKETS,
+     '            kept.extend_from_slice(&points[start..start + len]);\n            *kept_len = len;\n',
+     '            kept.extend_from_slice(&points[start..start + len.min(1)]);\n            *kept_len = len.min(1);\n'),
+    ('what is left of a bucket in the end is not added to its sum', BUCKETS,
+     '        for &(x, y) in kept_points.by_ref().take(len) {\n            P::add_coordinates(sum, x, y);\n        }\n',
+     '        for &(x, y) in kept_points.by_ref().take(len).skip(1) {\n            P::add_coordinates(sum, x, y);\n        }\n'),
+    ('chord: the numerator has the wrong sign', BUCKETS,
+     '(y2 - y1) * inverse',
+     '(y1 - y2) * inverse'),
+    ('x of the sum subtracts the first x twice', BUCKETS,
+     'let x3 = slope.square() - x1 - x2;',
+     'let x3 = slope.square() - x1 - x1;'),
+    ('y of the sum subtracts the second y', BUCKETS,
+     'let y3 = slope * (x1 - x3) - y1;',
+     'let y3 = slope * (x1 - x3) - y2;'),
+    ('y of the sum has the wrong sign', BUCKETS,
+     'let y3 = slope * (x1 - x3) - y1;',
+     'let y3 = slope * (x3 - x1) - y1;'),
+    ('an inverse is not divided by the product before it', BUCKETS,
+     'inverses[k] = inverse * before;',
+     'inverses[k] = inverse;'),
+    ('the running inverse is not multiplied by the denominator', BUCKETS,
+     '            inverse = inverse * denominators[k];\n',
+     ''),
+    ('the first inverse takes the first product for one', BUCKETS,
+     'let before = if k == 0 { one } else { inverses[k - 1] };',
+     'let before = inverses[k.saturating_sub(1)];'),
+    ('the product skips a denominator', BUCKETS,
+     '                product = product * denominator;\n                denominators.push(denominator);\n',
+     '                if denominators.len() != 1 {\n                    product = product * denominator;\n                }\n                denominators.push(denominator);\n'),
+    ('too few bases are summed in affine coordinates all the same', BUCKETS,
+     '    if bases.len() < 2 * min_pairs {\n        return None;\n    }\n',
+     ''),
+    ('the fallback adds where it should subtract', BUCKETS,
+     '                sums[bucket] -= base;\n',
+     '                sums[bucket] += base;\n'),
+    ('the fallback never runs', BUCKETS,
+     '    if add_in_affine(sums, bases, digits, chunk, P::Coordinate::MIN_PAIRS).is_none() {',
+     '    if add_in_affine(sums, bases, digits, chunk, P::Coordinate::MIN_PAIRS).is_none() && sums.is_empty() {'),
+    ('the fallback runs after the affine sums as well', BUCKETS,
+     '    if add_in_affine(sums, bases, digits, chunk, P::Coordinate::MIN_PAIRS).is_none() {',
+     '    if add_in_affine(sums, bases, digits, chunk, P::Coordinate::MIN_PAIRS).is_none() || !sums.is_empty() {'),
+    ('bases and digits of different lengths are accepted', BUCKETS,
+     '    assert_eq!(bases.len(), digits.len());\n\n    // A chunk has work',
+     '\n    // A chunk has work'),
+    ('G1: a point replaces the sum it should be added to', G1,
+     '        if bool::from(sum.is_identity()) {\n            *sum = G1Projective { x, y, z: Fp::one() };',
+     '        if true {\n            *sum = G1Projective { x, y, z: Fp::one() };'),
+    ('G1: the point at infinity has coordinates', G1,
+     '    fn coordinates(&self) -> Option<(Fp, Fp)> {\n        if bool::from(self.infinity) {',
+     '    fn coordinates(&self) -> Option<(Fp, Fp)> {\n        if false {'),
+    ('G1: a point is added with its coordinates swapped', G1,
+     '            *sum = sum.add_mixed(&G1Affine {\n                x,\n                y,\n',
+     '            *sum = sum.add_mixed(&G1Affine {\n                x: y,\n                y: x,\n'),
+    ('G2: a point replaces the sum it should be added to', G2,
+     '        if bool::from(sum.is_identity()) {\n            *sum = G2Projective {\n                x,\n                y,\n                z: Fp2::one(),',
+     '        if true {\n            *sum = G2Projective {\n                x,\n                y,\n                z: Fp2::one(),'),
+    ('G2: the point at infinity has coordinates', G2,
+     '    fn coordinates(&self) -> Option<(Fp2, Fp2)> {\n        if bool::from(self.infinity) {',
+     '    fn coordinates(&self) -> Option<(Fp2, Fp2)> {\n        if false {'),
+    ('engine: the G1 buckets are left as they were', PAIRINGS,
+     '        G1Projective::add_to_buckets_vartime(buckets, bases, digits)\n',
+     '        let _ = (buckets, bases, digits);\n'),
+    ('engine: the G2 buckets are left as they were', PAIRINGS,
+     '        G2Projective::add_to_buckets_vartime(buckets, bases, digits)\n',
+     '        let _ = (buckets, bases, digits);\n'),
+    ('chord: the denominator has the wrong sign', BUCKETS,
+     '                let denominator = x2 - x1;\n',
+     '                let denominator = x1 - x2;\n'),
+    ('the odd point of a bucket is dropped', BUCKETS,
+     '            *len -= sums;\n',
+     '            *len = sums;\n'),
+    ('the odd point of a bucket is taken from its front', BUCKETS,
+     '                points[start + sums] = points[start + *len - 1];\n',
+     '                points[start + sums] = points[start];\n'),
+    ('a pair that shares an x is taken for any other', BUCKETS,
+     "                if x1 == x2 {\n                    shared_x = true;\n                    break 'level;\n                }\n",
+     ''),
+    ('a level is added as far as its first pair that shares an x', BUCKETS,
+     '                    shared_x = true;\n',
+     '                    shared_x = false;\n'),
+    ('the pairs that share an x are left in their buckets', BUCKETS,
+     '            set_aside(points, starts, lens, aside);\n            continue;\n',
+     '            let _ = &aside;\n            continue;\n'),
+    ('the halving stops at a level with a pair that shares an x', BUCKETS,
+     '            set_aside(points, starts, lens, aside);\n            continue;\n',
+     '            set_aside(points, starts, lens, aside);\n            return;\n'),
+    ('only the first point of a pair is set aside', BUCKETS,
+     '                aside.extend([(bucket, first), (bucket, second)]);\n',
+     '                aside.extend([(bucket, first)]);\n'),
+    ('only the second point of a pair is set aside', BUCKETS,
+     '                aside.extend([(bucket, first), (bucket, second)]);\n',
+     '                aside.extend([(bucket, second)]);\n'),
+    ('what is set aside is set aside for the first bucket', BUCKETS,
+     '                aside.extend([(bucket, first), (bucket, second)]);\n',
+     '                aside.extend([(0, first), (0, second)]);\n'),
+    ('a point and itself are set aside, a point and its negative are not', BUCKETS,
+     '            if first.0 == second.0 {\n                aside.extend(',
+     '            if first == second {\n                aside.extend('),
+    ('a point and its negative are set aside, a point and itself are not', BUCKETS,
+     '            if first.0 == second.0 {\n                aside.extend(',
+     '            if first.0 == second.0 && first != second {\n                aside.extend('),
+    ('a pair after one set aside does not move up', BUCKETS,
+     '                points[start + left] = first;\n                points[start + left + 1] = second;\n',
+     ''),
+    ('a pair after one set aside moves up one place too few', BUCKETS,
+     '                points[start + left] = first;\n                points[start + left + 1] = second;\n',
+     '                points[start + left + 1] = first;\n                points[start + left + 2] = second;\n'),
+    ('a pair that is kept is counted as one point', BUCKETS,
+     '                left += 2;\n',
+     '                left += 1;\n'),
+    ('the odd point of a bucket is lost when a pair is set aside', BUCKETS,
+     '            points[start + left] = points[start + *len - 1];\n            left += 1;\n',
+     '            points[start + left] = points[start + *len - 1];\n'),
+    ('the odd point of a bucket does not move up when a pair is set aside', BUCKETS,
+     '            points[start + left] = points[start + *len - 1];\n            left += 1;\n',
+     '            left += 1;\n'),
+    ('a bucket is left one point longer when pairs are set aside', BUCKETS,
+     '        *len = left;\n',
+     '        *len = left + 1;\n'),
+    ('what was set aside is not added to its sum', BUCKETS,
+     '        for (bucket, (x, y)) in aside.drain(..) {\n            P::add_coordinates(&mut sums[bucket], x, y);\n        }\n',
+     '        aside.clear();\n'),
+    ('what was set aside is added to the neighbouring sum', BUCKETS,
+     '        for (bucket, (x, y)) in aside.drain(..) {\n            P::add_coordinates(&mut sums[bucket], x, y);\n',
+     '        for (bucket, (x, y)) in aside.drain(..) {\n            let bucket = (bucket + 1) % sums.len();\n            P::add_coordinates(&mut sums[bucket], x, y);\n'),
+    ('what was set aside is added as its negative', BUCKETS,
+     '        for (bucket, (x, y)) in aside.drain(..) {\n            P::add_coordinates(&mut sums[bucket], x, y);\n',
+     '        for (bucket, (x, y)) in aside.drain(..) {\n            P::add_coordinates(&mut sums[bucket], x, -y);\n'),
+    ('what was set aside is added twice', BUCKETS,
+     '        for (bucket, (x, y)) in aside.drain(..) {\n            P::add_coordinates(&mut sums[bucket], x, y);\n',
+     '        for (bucket, (x, y)) in aside.drain(..) {\n            P::add_coordinates(&mut sums[bucket], x, y);\n            P::add_coordinates(&mut sums[bucket], x, y);\n'),
+    ('what was set aside in one chunk is forgotten in the next', BUCKETS,
+     '        for (bucket, (x, y)) in aside.drain(..) {\n            P::add_coordinates(&mut sums[bucket], x, y);\n        }\n',
+     '        if bases.len() == chunk {\n            aside.clear();\n        }\n        for (bucket, (x, y)) in aside.drain(..) {\n            P::add_coordinates(&mut sums[bucket], x, y);\n        }\n'),
+]
 
-# The defects that leave a level added and its buckets as long as they were, so that the halving never ends.
-ENDLESS = {"a bucket keeps its length"}
-FILES = [LANES, KERNEL, BUCKETS]
+GROUPS = {"portable": PORTABLE, "kernel": KERNEL_MUTANTS, "halving": HALVING}
+
+# The defects that leave a level as it was, so that the halving never ends: a level added with its buckets as
+# long as they were, or a pair that shares an `x` left in its bucket.
+ENDLESS = {
+    "a bucket keeps its length",
+    "the pairs that share an x are left in their buckets",
+    "a point and itself are set aside, a point and its negative are not",
+    "a point and its negative are set aside, a point and itself are not",
+}
+FILES = [LANES, KERNEL, BUCKETS, G1, G2, PAIRINGS]
 
 
 def mutants(group=None):

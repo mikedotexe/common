@@ -10,6 +10,11 @@
 //! for all the pairs of all the buckets, and so on again for as long as there
 //! are pairs enough to be worth an inversion.
 //!
+//! Two points with the same `x` are a point and itself, or a point and its
+//! negative, and no chord runs through them. Such a pair is not added here:
+//! both points are set aside for the sum of their bucket, whose formulas are
+//! complete, and the pairs around them are added as if they were not there.
+//!
 //! The pairs of a level have nothing to do with one another but for that
 //! inversion, so a CPU with AVX-512 IFMA adds those of G1 eight at a time:
 //! see [`lanes`].
@@ -26,7 +31,7 @@ mod avx512ifma;
 // Only the kernel for x86-64 and the tests use all of it.
 #[cfg_attr(not(any(target_arch = "x86_64", test)), allow(dead_code))]
 mod lanes;
-pub use lanes::{BLOCK_OVERRIDE, LANES_OFF};
+pub use lanes::{BLOCK_OVERRIDE, LANES_OFF, LEVELS_HANDED_BACK, LEVELS_IN_LANES};
 
 /// Fork only: whether this CPU adds the pairs of G1 in lanes.
 pub fn lanes_available() -> bool {
@@ -65,9 +70,10 @@ pub(crate) trait Coordinate:
     fn invert(&self) -> Option<Self>;
 
     /// Adds the points of every bucket in pairs, one level of [`halve`], if
-    /// the field has a faster way to than one pair at a time and the points
-    /// allow it: bucket `b` is the `lens[b]` points from `points[starts[b]]`
-    /// on, before and after. Returns `false`, with nothing changed, if not.
+    /// the field has a faster way to than one pair at a time: bucket `b` is
+    /// the `lens[b]` points from `points[starts[b]]` on, before and after.
+    /// Returns `false`, with nothing changed, if it has none, or if the two
+    /// points of some pair share an `x`.
     fn add_pairs(
         _points: &mut [(Self, Self)],
         _starts: &[usize],
@@ -215,9 +221,7 @@ fn bucket_of(digit: i32) -> Option<usize> {
 /// `min_pairs` additions.
 ///
 /// Returns `None`, with the sums as they were, if the bases are too few for
-/// that, or if a point with `y = 0` met itself in a bucket. The curves here
-/// have no such point, so only a base that is not on its curve does that, and
-/// the caller's complete formulas are left to make of it what they will.
+/// that.
 fn add_in_affine<P: BucketPoint>(
     sums: &mut [P::Sum],
     bases: &[P],
@@ -239,6 +243,9 @@ fn add_in_affine<P: BucketPoint>(
     // holds the buckets one after another: what the halving left of them.
     let mut kept_lens = vec![0; sums.len()];
     let mut kept = Vec::new();
+    // The points of the pairs of a chunk that shared an `x`, each with its
+    // bucket.
+    let mut aside = Vec::new();
     let mut denominators = Vec::new();
     let mut inverses = Vec::new();
     let mut scratch = <P::Coordinate as Coordinate>::Scratch::default();
@@ -293,8 +300,14 @@ fn add_in_affine<P: BucketPoint>(
             &mut denominators,
             &mut inverses,
             &mut scratch,
+            &mut aside,
             min_pairs,
-        )?;
+        );
+
+        // What was set aside goes into the sum of its bucket.
+        for (bucket, (x, y)) in aside.drain(..) {
+            P::add_coordinates(&mut sums[bucket], x, y);
+        }
 
         // What is left of each bucket waits for the next chunk, where there
         // may be pairs enough again.
@@ -319,8 +332,9 @@ fn add_in_affine<P: BucketPoint>(
 /// again, for as long as there are at least `min_pairs` pairs to add: bucket
 /// `b` is the `lens[b]` points from `points[starts[b]]` on, before and after.
 ///
-/// Returns `None`, with the buckets in no particular state, if a point with
-/// `y = 0` met itself.
+/// Two points that share an `x` are not added. Both go to `aside`, each with
+/// the number of its bucket, and their bucket goes on without them.
+#[allow(clippy::too_many_arguments)]
 fn halve<F: Coordinate>(
     points: &mut [(F, F)],
     starts: &[usize],
@@ -328,13 +342,14 @@ fn halve<F: Coordinate>(
     denominators: &mut Vec<F>,
     inverses: &mut Vec<F>,
     scratch: &mut F::Scratch,
+    aside: &mut Vec<(usize, (F, F))>,
     min_pairs: usize,
-) -> Option<()> {
+) {
     let one = F::one();
     loop {
         let pairs: usize = lens.iter().map(|len| len / 2).sum();
         if pairs == 0 || pairs < min_pairs {
-            return Some(());
+            return;
         }
 
         // The field's own way, if it has one and these points allow it.
@@ -342,35 +357,41 @@ fn halve<F: Coordinate>(
             continue;
         }
 
-        // The slope of the line through two points is a quotient. Its
-        // denominator is the difference of their `x`, or twice their `y` if
-        // they are the same point. Two points with the same `x` that are not
-        // the same point are each other's negatives: their sum is the point
-        // at infinity, no slope is needed, and one stands in.
+        // The slope of the line through two points is a quotient, and its
+        // denominator is the difference of their `x`. Two points with the
+        // same `x` have no such line: they are the same point, or each
+        // other's negatives.
         //
         // `inverses[k]` is at first the product of the first `k + 1`
         // denominators.
         denominators.clear();
         inverses.clear();
         let mut product = one;
-        for (&start, &len) in starts.iter().zip(lens.iter()) {
+        let mut shared_x = false;
+        'level: for (&start, &len) in starts.iter().zip(lens.iter()) {
             for pair in points[start..start + len].chunks_exact(2) {
-                let ((x1, y1), (x2, y2)) = (pair[0], pair[1]);
-                let denominator = if x1 != x2 {
-                    x2 - x1
-                } else if y1 == y2 {
-                    y1 + y1
-                } else {
-                    one
-                };
+                let (x1, x2) = (pair[0].0, pair[1].0);
+                if x1 == x2 {
+                    shared_x = true;
+                    break 'level;
+                }
+                let denominator = x2 - x1;
                 product = product * denominator;
                 denominators.push(denominator);
                 inverses.push(product);
             }
         }
+        if shared_x {
+            // Without such pairs the level is begun again, and in the
+            // field's own way if it has one.
+            set_aside(points, starts, lens, aside);
+            continue;
+        }
 
         // One inversion for all the denominators.
-        let mut inverse = product.invert()?;
+        let mut inverse = product
+            .invert()
+            .expect("no denominator is zero, so their product is not");
         for k in (0..pairs).rev() {
             let before = if k == 0 { one } else { inverses[k - 1] };
             inverses[k] = inverse * before;
@@ -381,32 +402,54 @@ fn halve<F: Coordinate>(
         // sum is written no further along than the points it was read from.
         let mut inverse_of_pair = inverses.iter();
         for (&start, len) in starts.iter().zip(lens.iter_mut()) {
-            let mut written = 0;
-            for pair in 0..*len / 2 {
+            let sums = *len / 2;
+            for pair in 0..sums {
                 let (x1, y1) = points[start + 2 * pair];
                 let (x2, y2) = points[start + 2 * pair + 1];
                 let inverse = *inverse_of_pair
                     .next()
                     .expect("there is an inverse for each pair");
-                let slope = if x1 != x2 {
-                    (y2 - y1) * inverse
-                } else if y1 == y2 {
-                    let square = x1.square();
-                    (square + square + square) * inverse
-                } else {
-                    continue;
-                };
+                let slope = (y2 - y1) * inverse;
                 let x3 = slope.square() - x1 - x2;
                 let y3 = slope * (x1 - x3) - y1;
-                points[start + written] = (x3, y3);
-                written += 1;
+                points[start + pair] = (x3, y3);
             }
+            // A bucket with an odd number of points keeps the last one,
+            // after its sums.
             if *len % 2 == 1 {
-                points[start + written] = points[start + *len - 1];
-                written += 1;
+                points[start + sums] = points[start + *len - 1];
             }
-            *len = written;
+            *len -= sums;
         }
+    }
+}
+
+/// Takes out of every bucket each pair whose two points share an `x`. Both
+/// points go to `aside`, each with the number of its bucket, and the points
+/// after them move up, so that the pairs that are left are pairs that were.
+fn set_aside<F: Coordinate>(
+    points: &mut [(F, F)],
+    starts: &[usize],
+    lens: &mut [usize],
+    aside: &mut Vec<(usize, (F, F))>,
+) {
+    for (bucket, (&start, len)) in starts.iter().zip(lens.iter_mut()).enumerate() {
+        let mut left = 0;
+        for pair in 0..*len / 2 {
+            let (first, second) = (points[start + 2 * pair], points[start + 2 * pair + 1]);
+            if first.0 == second.0 {
+                aside.extend([(bucket, first), (bucket, second)]);
+            } else {
+                points[start + left] = first;
+                points[start + left + 1] = second;
+                left += 2;
+            }
+        }
+        if *len % 2 == 1 {
+            points[start + left] = points[start + *len - 1];
+            left += 1;
+        }
+        *len = left;
     }
 }
 
@@ -481,7 +524,7 @@ mod tests {
                     assert!(summed.is_none());
                     assert!(actual.iter().all(|sum| bool::from(sum.is_identity())));
                 } else {
-                    assert!(summed.is_some(), "the bases are on the curve");
+                    assert!(summed.is_some(), "the bases are enough");
                     assert_eq!(
                         actual, expected,
                         "chunks of {chunk}, no fewer than {min_pairs} pairs"
@@ -576,8 +619,8 @@ mod tests {
     {
         let others = multiples::<G>(40);
         let base = others[7];
-        // A base added to itself is doubled, and its doubles are doubled in
-        // turn. An odd number of them also adds a double to the base.
+        // Two copies that are a pair are set aside. An odd number of copies
+        // leaves one of them in the bucket, with whatever else is there.
         for copies in [2, 3, 4, 5, 6, 7, 8, 31, 32, 33, 64] {
             let mut bases = vec![base; copies];
             let mut digits = vec![3; copies];
@@ -698,9 +741,9 @@ mod tests {
         }
     }
 
-    /// A point with `y = 0` is not on the curve. Doubling it has no slope,
-    /// so the sums in affine coordinates give up, and the buckets are what
-    /// adding one base at a time makes of it.
+    /// A point with `y = 0` is not on the curve, and it is its own negative.
+    /// Where it meets itself it is set aside as any point is, and its bucket
+    /// is what adding one base at a time makes of it.
     #[test]
     fn a_base_that_is_not_on_the_curve() {
         let mut bytes = [0; 96];
@@ -709,8 +752,7 @@ mod tests {
         assert!(bogus.coordinates().is_some());
         assert!(!bool::from(bogus.is_on_curve()));
 
-        // The point meets itself in a bucket that has nothing else, in the
-        // third pair of bases.
+        // The point meets itself in a bucket that has nothing else.
         let mut bases = multiples::<G1Projective>(300);
         bases[4] = bogus;
         bases[5] = bogus;
@@ -723,20 +765,13 @@ mod tests {
         testing::in_every_way(|| {
             for chunk in [usize::MAX, 2] {
                 let mut sums = held.clone();
-                assert!(add_in_affine(&mut sums, &bases, &digits, chunk, 1).is_none());
-                // Nothing was added, although chunks before that one went
-                // well.
-                assert_eq!(sums, held);
-            }
-
-            let mut actual = held.clone();
-            add_to_buckets_vartime(&mut actual, &bases, &digits);
-            // The sums are not points of the curve either, so compare them
-            // as they are held.
-            for (actual, expected) in actual.iter().zip(&expected) {
+                assert!(add_in_affine(&mut sums, &bases, &digits, chunk, 1).is_some());
+                assert_eq!(sums[0], expected[0]);
+                // The other sum is not a point of the curve either, so
+                // compare it as it is held.
                 assert_eq!(
-                    (actual.x, actual.y, actual.z),
-                    (expected.x, expected.y, expected.z)
+                    (sums[1].x, sums[1].y, sums[1].z),
+                    (expected[1].x, expected[1].y, expected[1].z)
                 );
             }
         });
@@ -766,7 +801,11 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    /// What the halving leaves of each bucket, with the pairs of every level
+    /// The points that the halving leaves in each bucket and the points that
+    /// it sets aside.
+    type Halved = (Vec<Vec<(Fp, Fp)>>, Vec<(usize, (Fp, Fp))>);
+
+    /// What the halving makes of the buckets, with the pairs of every level
     /// added in the given way.
     fn halved(
         way: Way,
@@ -774,11 +813,12 @@ mod tests {
         starts: &[usize],
         lens: &[usize],
         min_pairs: usize,
-    ) -> Vec<Vec<(Fp, Fp)>> {
+    ) -> Halved {
         testing::in_the_way(way, || {
             let (mut points, mut lens) = (points.to_vec(), lens.to_vec());
             let (mut denominators, mut inverses) = (Vec::new(), Vec::new());
             let mut scratch = Default::default();
+            let mut aside = Vec::new();
             halve(
                 &mut points,
                 starts,
@@ -786,15 +826,27 @@ mod tests {
                 &mut denominators,
                 &mut inverses,
                 &mut scratch,
+                &mut aside,
                 min_pairs,
-            )
-            .expect("the points are on the curve");
-            starts
+            );
+            let left = starts
                 .iter()
                 .zip(&lens)
                 .map(|(&start, &len)| points[start..start + len].to_vec())
-                .collect()
+                .collect();
+            (left, aside)
         })
+    }
+
+    /// Where each bucket starts, for buckets laid out one after another.
+    fn starts_of(lens: &[usize]) -> Vec<usize> {
+        lens.iter()
+            .scan(0, |total, &len| {
+                let start = *total;
+                *total += len;
+                Some(start)
+            })
+            .collect()
     }
 
     /// The lanes leave of every bucket the very points that adding one pair
@@ -815,13 +867,8 @@ mod tests {
             &[2; 350],
         ];
         for lens in shapes {
-            let mut starts = Vec::new();
-            let mut total = 0;
-            for &len in lens {
-                starts.push(total);
-                total += len;
-            }
-            assert!(total <= points.len());
+            let starts = starts_of(lens);
+            assert!(lens.iter().sum::<usize>() <= points.len());
 
             for min_pairs in [1, 20, 300] {
                 testing::levels();
@@ -829,6 +876,7 @@ mod tests {
                 let (added, declined) = testing::levels();
                 assert_eq!(declined, 0);
                 assert!(added > 0, "the lanes were not asked");
+                assert!(by_lanes.1.is_empty(), "points that differ were set aside");
                 assert_eq!(
                     by_lanes,
                     halved(Way::OnePairAtATime, &points, &starts, lens, min_pairs)
@@ -839,34 +887,236 @@ mod tests {
                     halved(Way::ThisCpu, &points, &starts, lens, min_pairs)
                 );
                 if min_pairs == 1 {
-                    assert!(by_lanes.iter().all(|bucket| bucket.len() <= 1));
+                    assert!(by_lanes.0.iter().all(|bucket| bucket.len() <= 1));
                 }
             }
         }
     }
 
-    /// A level with a doubling in it is added one pair at a time, the levels
-    /// after it are added in lanes again, and the buckets are right.
+    /// The lanes hand back a level in which two points share an `x`. Once the
+    /// two are set aside the lanes add that level and every level after it,
+    /// and the buckets are right.
     #[test]
-    fn the_lanes_hand_back_a_level_they_cannot_add() {
+    fn the_lanes_add_a_level_once_its_pair_is_set_aside() {
         let others = multiples::<G1Projective>(64);
-        // Three in a row, so that two of them are a pair wherever the pairs
-        // begin.
+        // At the first level. Three in a row, so that two of them are a pair
+        // wherever the pairs begin.
         let mut bases = vec![others[7]; 3];
         bases.extend_from_slice(&others);
         let digits = vec![1; bases.len()];
         let mut expected = vec![G1Projective::identity(); 2];
         one_at_a_time(&mut expected, &bases, &digits);
-
         testing::in_the_way(Way::Model, || {
             testing::levels();
             let mut actual = vec![G1Projective::identity(); 2];
             assert!(add_in_affine(&mut actual, &bases, &digits, usize::MAX, 1).is_some());
-            let (added, declined) = testing::levels();
-            assert!(declined > 0, "the doubling was added in lanes");
-            assert!(added > 0, "no level was added in lanes");
+            // Without the pair there are 65 points, and seven levels take
+            // them to one.
+            assert_eq!(testing::levels(), (7, 1));
             assert_eq!(actual, expected);
         });
+
+        // At the second level. Multiples 21 and 24 of the generator have the
+        // sum that multiples 23 and 22 have, and the two sums are a pair.
+        let mut points: Vec<(Fp, Fp)> = others
+            .iter()
+            .map(|point| point.coordinates().expect("no multiple is at infinity"))
+            .collect();
+        points.swap(21, 23);
+        testing::levels();
+        let (left, aside) = halved(Way::Model, &points, &[0], &[64], 1);
+        // The first level, then 30 points: five levels take them to one.
+        assert_eq!(testing::levels(), (6, 1));
+        assert_eq!(left[0].len(), 1);
+        assert_eq!(aside.len(), 2);
+        assert_eq!(aside[0], aside[1]);
+        assert_eq!(aside[0].0, 0);
+        assert_eq!(
+            (left, aside),
+            halved(Way::OnePairAtATime, &points, &[0], &[64], 1)
+        );
+    }
+
+    /// The pairs that share an `x` leave their buckets, both points of each,
+    /// and nothing else moves but up into their places.
+    #[test]
+    fn pairs_that_share_an_x_are_set_aside() {
+        let multiples = multiples::<G1Projective>(10);
+        let point = |index: usize| multiples[index].coordinates().expect("not at infinity");
+        let negative = |index: usize| {
+            let (x, y) = point(index);
+            (x, -y)
+        };
+
+        let buckets = [
+            // A point and itself, a pair to keep, a point and its negative,
+            // and a point without another.
+            vec![
+                point(0),
+                point(0),
+                point(1),
+                point(2),
+                point(3),
+                negative(3),
+                point(4),
+            ],
+            // Nothing that shares an `x`.
+            vec![point(5), point(6)],
+            // Nothing else.
+            vec![negative(7), point(7)],
+            // None.
+            vec![],
+            // Two that share an `x` and are no pair: the pairs are counted
+            // from the start of the bucket.
+            vec![point(8), point(9), point(9)],
+            // The same two as a pair, after one to keep and before the end.
+            vec![point(1), point(8), point(9), point(9)],
+        ];
+        let lens_before: Vec<usize> = buckets.iter().map(Vec::len).collect();
+        let starts = starts_of(&lens_before);
+        let mut points = buckets.concat();
+        let mut lens = lens_before.clone();
+        // What was aside already stays there.
+        let mut aside = vec![(5, point(2))];
+        set_aside(&mut points, &starts, &mut lens, &mut aside);
+
+        assert_eq!(
+            aside,
+            [
+                (5, point(2)),
+                (0, point(0)),
+                (0, point(0)),
+                (0, point(3)),
+                (0, negative(3)),
+                (2, negative(7)),
+                (2, point(7)),
+                (5, point(9)),
+                (5, point(9)),
+            ]
+        );
+        let left: Vec<&[(Fp, Fp)]> = starts
+            .iter()
+            .zip(&lens)
+            .map(|(&start, &len)| &points[start..start + len])
+            .collect();
+        let expected: [&[(Fp, Fp)]; 6] = [
+            &[point(1), point(2), point(4)],
+            &[point(5), point(6)],
+            &[],
+            &[],
+            &[point(8), point(9), point(9)],
+            &[point(1), point(8)],
+        ];
+        assert_eq!(left, expected);
+    }
+
+    /// With the lanes the halving sets aside what it sets aside one pair at a
+    /// time, and leaves what it leaves, coordinate for coordinate, when
+    /// points share an `x` at one level and at another.
+    #[test]
+    fn the_lanes_set_aside_what_one_pair_at_a_time_sets_aside() {
+        let multiples = multiples::<G1Projective>(400);
+        let mut points: Vec<(Fp, Fp)> = multiples
+            .iter()
+            .map(|point| point.coordinates().expect("no multiple is at infinity"))
+            .collect();
+        // At the first level: a point and itself, and a point and its
+        // negative, in the first batch of eight pairs, in the last, which
+        // is not full, and in between.
+        for (pair, negate) in [
+            (0, false),
+            (3, true),
+            (57, false),
+            (100, true),
+            (199, false),
+        ] {
+            let (x, y) = points[2 * pair];
+            points[2 * pair + 1] = (x, if negate { -y } else { y });
+        }
+        // At the second: multiples 21, 22, 23 and 24 of the generator are
+        // two pairs with the same sum.
+        points.swap(21, 23);
+        // Each shape with the points it sets aside. In the second, the
+        // buckets begin where two of the five are not a pair, and those stay.
+        let shapes: [(&[usize], usize); 3] = [
+            (&[400], 12),
+            (&[100, 1, 0, 199, 60, 40], 8),
+            (&[4; 100], 12),
+        ];
+        for (lens, points_aside) in shapes {
+            let starts = starts_of(lens);
+            for min_pairs in [1, 20] {
+                testing::levels();
+                let by_lanes = halved(Way::Model, &points, &starts, lens, min_pairs);
+                let (added, declined) = testing::levels();
+                // Once at each of the two levels.
+                assert_eq!(declined, 2);
+                assert!(added >= 2, "the lanes added {added} levels");
+                assert_eq!(by_lanes.1.len(), points_aside);
+                assert_eq!(
+                    by_lanes,
+                    halved(Way::OnePairAtATime, &points, &starts, lens, min_pairs)
+                );
+                assert_eq!(
+                    by_lanes,
+                    halved(Way::ThisCpu, &points, &starts, lens, min_pairs)
+                );
+            }
+        }
+    }
+
+    /// Every way gives the same sums in the same coordinates when bases
+    /// double and cancel in their buckets, so no sum depends on the CPU that
+    /// made it.
+    #[test]
+    fn every_way_holds_the_sums_alike() {
+        let mut bases = multiples::<G1Projective>(900);
+        let held: Vec<G1Projective> = (0..6)
+            .map(|bucket| match bucket % 3 {
+                0 => G1Projective::identity(),
+                1 => G1Projective::generator() * crate::Scalar::from(77 + bucket as u64),
+                _ => G1Projective::generator().double(),
+            })
+            .collect();
+        let mut digits = digits(bases.len(), held.len(), 21);
+        // A base twice over with one digit, which doubles it, and a base
+        // twice over with digits of either sign, which cancels it. The two
+        // are next to each other in their bucket, and a pair in half of the
+        // cases.
+        for index in (0..bases.len() - 1).step_by(7) {
+            bases[index + 1] = bases[index];
+            digits[index + 1] = if index % 2 == 0 {
+                digits[index]
+            } else {
+                -digits[index]
+            };
+        }
+        let mut expected = held.clone();
+        one_at_a_time(&mut expected, &bases, &digits);
+
+        for chunk in [usize::MAX, 256, 100] {
+            for min_pairs in [1, 40] {
+                let mut all = Vec::new();
+                testing::in_every_way(|| {
+                    testing::levels();
+                    let mut sums = held.clone();
+                    assert!(add_in_affine(&mut sums, &bases, &digits, chunk, min_pairs).is_some());
+                    if testing::way() == Way::Model {
+                        let (added, declined) = testing::levels();
+                        assert!(declined > 0, "no pair shared an `x`");
+                        assert!(added >= declined, "{added} added, {declined} declined");
+                    }
+                    assert_eq!(sums, expected);
+                    all.push(
+                        sums.iter()
+                            .map(|sum| (sum.x, sum.y, sum.z))
+                            .collect::<Vec<_>>(),
+                    );
+                });
+                assert_eq!(all.len(), 3);
+                assert!(all.iter().all(|sums| *sums == all[0]));
+            }
+        }
     }
 
     #[test]

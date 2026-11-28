@@ -73,17 +73,6 @@ const P: [u64; LIMBS] = to_radix52(&MODULUS);
 /// `-p^-1 mod 2^52`: the low bits of the scalar kernels' `-p^-1 mod 2^64`.
 const NEG_INV: u64 = INV & MASK;
 
-/// `p - 2`, the exponent that inverts.
-const P_MINUS_2: Words = {
-    let mut exponent = MODULUS;
-    exponent[0] -= 2;
-    exponent
-};
-
-/// The index of the top set bit of `p - 2`.
-const TOP_BIT: usize = 380;
-const _: () = assert!(P_MINUS_2[TOP_BIT / 64] >> (TOP_BIT % 64) == 1);
-
 /// Eight integers below `2^384`, limb-major: register `i` holds limb `i` of
 /// all eight.
 #[derive(Clone, Copy)]
@@ -285,25 +274,6 @@ impl Vector {
         }
         Self(out)
     }
-
-    /// Raises every lane to the power `p - 2`.
-    ///
-    /// For a nonzero lane `a` this is `2^832 / a` modulo `p`: the lane is
-    /// the Montgomery form `x * 2^416` of some `x`, and the result is that of
-    /// `1 / x`. The sequence of operations depends only on `p`.
-    #[target_feature(enable = "avx512f,avx512ifma")]
-    pub(crate) fn invert(&self) -> Self {
-        let mut out = *self;
-        let mut bit = TOP_BIT;
-        while bit > 0 {
-            bit -= 1;
-            out = out.mul(&out);
-            if (P_MINUS_2[bit / 64] >> (bit % 64)) & 1 == 1 {
-                out = out.mul(self);
-            }
-        }
-        out
-    }
 }
 
 #[cfg(test)]
@@ -439,30 +409,6 @@ mod tests {
                 for lane in 0..LANES {
                     assert_eq!(product[lane], (a[lane] * b[lane] * bridge).0);
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn invert_matches_the_scalar_inverse() {
-        if !available() {
-            return;
-        }
-        // The scalar inverse of a stored integer `a` is stored as
-        // `2^768 / a` and this one is `2^832 / a`: a factor of 2^64.
-        let mut bridge = Fp::one();
-        for _ in 0..64 {
-            bridge += bridge;
-        }
-        for values in vectors().into_iter().take(6) {
-            // SAFETY: the CPU has AVX-512F and AVX-512 IFMA, checked above.
-            let inverse = unsafe { Vector::load(words(&values)).invert().reduce().store() };
-            for lane in 0..LANES {
-                let expected = values[lane]
-                    .invert()
-                    .map(|inverse| inverse * bridge)
-                    .unwrap_or(Fp::zero());
-                assert_eq!(inverse[lane], expected.0);
             }
         }
     }

@@ -887,6 +887,32 @@ fn load_lanes<'a, T>(
     Vector::load(values)
 }
 
+/// Inverts the eight field elements that the lanes of `values` hold in the
+/// representation of `Fp`, with one field inversion. No lane may be zero.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512ifma")]
+fn invert_lanes(values: &Vector) -> Vector {
+    let values = values.reduce().store().map(Fp);
+
+    // The inverse of the product of all eight, then of each from the products
+    // of the others, as `batch_normalize` does across points. One scalar
+    // inversion costs less than an eight-lane one.
+    let mut prefixes = [Fp::one(); LANES];
+    let mut acc = Fp::one();
+    for (prefix, value) in prefixes.iter_mut().zip(&values) {
+        *prefix = acc;
+        acc *= value;
+    }
+    let mut acc = acc.invert().unwrap();
+    let mut inverses = [Fp::zero(); LANES];
+    for ((inverse, prefix), value) in inverses.iter_mut().zip(&prefixes).zip(&values).rev() {
+        *inverse = acc * prefix;
+        acc *= value;
+    }
+
+    Vector::load(core::array::from_fn(|lane| &inverses[lane].0))
+}
+
 #[cfg(target_arch = "x86_64")]
 impl G1Projective {
     /// [`Self::batch_normalize`] with the field arithmetic done eight points
@@ -919,8 +945,10 @@ impl G1Projective {
         // z-coordinates in chunks 0 to `i`:
         //
         // - the forward products are `acc_i = Z_i * R * (R / R')^i`;
-        // - the inversion gives `R'^2 / acc_(m - 1)`, and multiplying that by
-        //   `R` gives `back_(m - 1)`, where `back_i = R' * (R' / R)^i / Z_i`;
+        // - `mul(acc_(m - 1), R)` is `Z_(m - 1) * (R / R')^m * R`, which is
+        //   what an `Fp` holding `Z_(m - 1) * (R / R')^m` stores, and the
+        //   `Fp` holding the inverse of that stores `back_(m - 1)`, where
+        //   `back_i = R' * (R' / R)^i / Z_i`;
         // - `mul(back_i, acc_(i - 1)) = R' / z_i`, and multiplying that by a
         //   stored `x * R` gives `(x / z_i) * R`, which is what `Fp` stores;
         // - `mul(back_i, z_i * R) = back_(i - 1)`.
@@ -941,7 +969,7 @@ impl G1Projective {
         }
 
         // No lane is zero: each is a product of nonzero z-coordinates.
-        let mut acc = acc.invert().mul(&ones);
+        let mut acc = invert_lanes(&acc.mul(&ones));
 
         for (i, (p, q)) in p.chunks(LANES).zip(q.chunks_mut(LANES)).enumerate().rev() {
             let zinv = if i == 0 {
@@ -1837,6 +1865,35 @@ fn test_batch_normalize() {
 
                 assert_eq!(&t[..], &expected[..]);
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[allow(unsafe_code)]
+fn test_invert_lanes() {
+    use rand_core::SeedableRng;
+
+    if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512ifma")) {
+        std::eprintln!("skipped: this CPU lacks AVX-512 IFMA");
+        return;
+    }
+
+    let mut rng = rand_xorshift::XorShiftRng::from_seed([0x2e; 16]);
+    let mut cases = std::vec![[Fp::one(); LANES], [-Fp::one(); LANES]];
+    for _ in 0..32 {
+        cases.push(core::array::from_fn(|_| {
+            Fp::try_from_rng(&mut rng).unwrap()
+        }));
+    }
+    for values in cases {
+        // SAFETY: the CPU has AVX-512F and AVX-512 IFMA, checked above.
+        let inverses = unsafe {
+            invert_lanes(&Vector::load(core::array::from_fn(|lane| &values[lane].0))).store()
+        };
+        for (inverse, value) in inverses.iter().zip(&values) {
+            assert_eq!(*inverse, value.invert().unwrap().0);
         }
     }
 }

@@ -1393,3 +1393,106 @@ fn tricking_miller_loop_result() {
         Gt::identity()
     );
 }
+
+/// BLS12-381 with every default of [`Engine`].
+#[cfg(all(test, feature = "alloc"))]
+#[derive(Clone, Debug)]
+struct Defaults;
+
+#[cfg(all(test, feature = "alloc"))]
+impl Engine for Defaults {
+    type Fr = Scalar;
+    type G1 = G1Projective;
+    type G1Affine = G1Affine;
+    type G2 = G2Projective;
+    type G2Affine = G2Affine;
+    type Gt = Gt;
+
+    fn pairing(p: &Self::G1Affine, q: &Self::G2Affine) -> Self::Gt {
+        pairing(p, q)
+    }
+}
+
+/// The buckets as the engine sums them are the buckets of the default of
+/// [`Engine`], which adds one base at a time, and both are the sums made here
+/// by hand.
+#[cfg(feature = "alloc")]
+#[test]
+fn test_buckets_are_those_of_the_default() {
+    use group::Curve;
+
+    // Enough bases for both groups to be summed in affine coordinates, with
+    // digits of every sign in a cycle of eleven: a base that repeats, the
+    // negative of a base and a base at infinity all share a digit with the
+    // base they are made from.
+    const BASES: usize = 400;
+    const BUCKETS: usize = 5;
+    let digits: Vec<i32> = (0..BASES).map(|i| (i * 7 % 11) as i32 - 5).collect();
+
+    fn check<G, F, D>(digits: &[i32], engine: F, default: D)
+    where
+        G: Curve + Group<Scalar = Scalar>,
+        G::Affine: Neg<Output = G::Affine>,
+        F: Fn(&mut [G], &[G::Affine], &[i32]),
+        D: Fn(&mut [G], &[G::Affine], &[i32]),
+    {
+        use group::CurveAffine;
+
+        let points: Vec<G> = (1..=digits.len() as u64)
+            .map(|i| G::generator() * Scalar::from(i))
+            .collect();
+        let mut bases = alloc::vec![G::Affine::identity(); digits.len()];
+        G::batch_normalize(&points, &mut bases);
+        bases[11] = bases[0];
+        bases[22] = -bases[0];
+        bases[45] = bases[1];
+        bases[30] = G::Affine::identity();
+
+        // Buckets that hold something keep it.
+        let held = G::generator().double();
+        let mut by_hand = alloc::vec![held; BUCKETS];
+        for (base, &digit) in bases.iter().zip(digits) {
+            if digit > 0 {
+                by_hand[digit as usize - 1] += *base;
+            } else if digit < 0 {
+                by_hand[(-digit) as usize - 1] -= *base;
+            }
+        }
+
+        let mut sums = alloc::vec![held; BUCKETS];
+        default(&mut sums, &bases, digits);
+        assert!(sums == by_hand, "the default");
+        let mut sums = alloc::vec![held; BUCKETS];
+        engine(&mut sums, &bases, digits);
+        assert!(sums == by_hand, "the engine");
+    }
+
+    check::<G1Projective, _, _>(
+        &digits,
+        Bls12::g1_add_to_buckets_vartime,
+        Defaults::g1_add_to_buckets_vartime,
+    );
+    check::<G2Projective, _, _>(
+        &digits,
+        Bls12::g2_add_to_buckets_vartime,
+        Defaults::g2_add_to_buckets_vartime,
+    );
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+#[should_panic]
+fn test_buckets_of_the_default_need_a_digit_for_each_base() {
+    let bases = [G1Affine::generator(); 3];
+    let mut sums = [G1Projective::identity(); 2];
+    Defaults::g1_add_to_buckets_vartime(&mut sums, &bases, &[1, 2]);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+#[should_panic]
+fn test_buckets_of_the_default_need_a_bucket_for_each_digit() {
+    let bases = [G1Affine::generator(); 3];
+    let mut sums = [G1Projective::identity(); 2];
+    Defaults::g1_add_to_buckets_vartime(&mut sums, &bases, &[1, -3, 2]);
+}

@@ -468,6 +468,37 @@ mod tests {
     }
 
     #[test]
+    fn mul_can_return_more_than_the_modulus() {
+        if !available() {
+            return;
+        }
+        // `a * b = 2p + 2^416`, so the multiple of `p` that the reduction
+        // adds is `(2^416 - 2) * p` and the product is `p + 1`. Random inputs
+        // land at or above `p` about once in 2^35 products.
+        let a = Fp::from_raw_unchecked([0x0001_821d_eb03_9292, 0, 0, 0, 0, 0]);
+        let b = Fp::from_raw_unchecked([
+            0xc335_bad0_dbb8_2853,
+            0x9fbc_6ac1_75f0_66f4,
+            0x50a4_ff15_a01f_a870,
+            0xbeb1_3053_a320_99cc,
+            0x792b_3448_bd91_3b50,
+            0x0000_a9bb_227a_2099,
+        ]);
+        let mut above = MODULUS;
+        above[0] += 1;
+
+        // SAFETY: the CPU has AVX-512F and AVX-512 IFMA, checked above.
+        let (product, reduced) = unsafe {
+            let product = Vector::load([&a.0; LANES]).mul(&Vector::load([&b.0; LANES]));
+            (product.store(), product.reduce().store())
+        };
+        for lane in 0..LANES {
+            assert_eq!(product[lane], above);
+            assert_eq!(reduced[lane], [1, 0, 0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
     fn zero_to_replaces_only_zero_lanes() {
         if !available() {
             return;

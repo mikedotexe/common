@@ -1871,6 +1871,55 @@ fn test_batch_normalize_avx512ifma() {
         }
     };
 
+    // A point whose normalization makes the vector multiplier return `p + 1`
+    // for both coordinates, which only the final reduction turns into the 1
+    // that `Fp` must hold. Random points reach that about once in 2^35
+    // products. Its x and y are stored as an integer `a`, and its z is such
+    // that the multiplier's other input is a `b` with `a * b = 2p + 2^416`.
+    let a = Fp::from_raw_unchecked([0x0001_821d_eb03_9292, 0, 0, 0, 0, 0]);
+    let above_modulus = G1Projective {
+        x: a,
+        y: a,
+        z: Fp::from_raw_unchecked([
+            0x1760_478b_2184_f938,
+            0xb2e6_8314_2e58_ab5e,
+            0x422a_9148_f47c_516f,
+            0x0a9a_bdac_b530_2f84,
+            0xe577_2305_733a_cede,
+            0x02a0_f03f_a730_12c8,
+        ]),
+    };
+    for length in 1..=LANES {
+        for position in 0..length {
+            // Alone among other points, then in every lane at once.
+            for everywhere in [false, true] {
+                let mut points = std::vec::Vec::with_capacity(length);
+                for index in 0..length {
+                    points.push(if everywhere || index == position {
+                        above_modulus
+                    } else {
+                        point(&mut rng)
+                    });
+                }
+                let mut expected = std::vec![G1Affine::generator(); length];
+                let mut actual = expected.clone();
+                G1Projective::batch_normalize(&points, &mut expected);
+                // SAFETY: the CPU has AVX-512F and AVX-512 IFMA, checked above.
+                unsafe { G1Projective::batch_normalize_avx512ifma(&points, &mut actual) };
+
+                assert_eq!(expected[position].x.0, [1, 0, 0, 0, 0, 0]);
+                assert_eq!(expected[position].y.0, [1, 0, 0, 0, 0, 0]);
+                for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        fields(actual),
+                        fields(expected),
+                        "length {length}, position {position}, point {index}"
+                    );
+                }
+            }
+        }
+    }
+
     // Every length around one and two chunks, then longer ones on and off a
     // chunk boundary.
     let lengths = (0..=17).chain([31, 32, 33, 63, 64, 65, 100, 257]);

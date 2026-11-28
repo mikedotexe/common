@@ -340,12 +340,6 @@ where
     G::Scalar: PrimeField,
     S: SourceBuilder<<G as Curve>::Affine>,
 {
-    let c = if exponents.len() < 32 {
-        3u32
-    } else {
-        (f64::from(exponents.len() as u32)).ln().ceil() as u32
-    };
-
     if let Some(query_size) = density_map.as_ref().get_query_size() {
         // If the density map has a known query size, it should not be
         // inconsistent with the number of exponents.
@@ -353,7 +347,39 @@ where
         assert!(query_size == exponents.len());
     }
 
+    let c = window_size(exponents_in_buckets(&exponents, density_map.as_ref()));
+
     pool.compute(move || multiexp_inner(bases, density_map, exponents, c))
+}
+
+/// The number of exponents whose bases are added into buckets: those in the
+/// query that are neither zero nor one.
+fn exponents_in_buckets<Q, F>(exponents: &[Exponent<F>], density_map: &Q) -> usize
+where
+    for<'a> &'a Q: QueryDensity,
+    F: PrimeField,
+{
+    exponents
+        .iter()
+        .zip(density_map.iter())
+        .filter(|(exponent, in_query)| *in_query && matches!(exponent, Exponent::Repr(_)))
+        .count()
+}
+
+/// The window size, in bits, for a multiexp in which `in_buckets` exponents
+/// reach a bucket.
+///
+/// A window costs one addition for each of those exponents and two for each
+/// of its `2^c - 1` buckets, however few of them were added into. The other
+/// exponents cost a window nothing, so they do not count: a witness is mostly
+/// zeros and ones, and the window that would suit all of its exponents is
+/// too wide for the rest.
+fn window_size(in_buckets: usize) -> u32 {
+    if in_buckets < 32 {
+        3
+    } else {
+        (in_buckets as f64).ln().ceil() as u32
+    }
 }
 
 #[cfg(feature = "pairing")]
@@ -400,4 +426,76 @@ fn test_with_bls12() {
     let fast = multiexp(&pool, (g, 0), FullDensity, v_bits).wait().unwrap();
 
     assert_eq!(naive, fast);
+}
+
+#[cfg(feature = "pairing")]
+#[test]
+fn test_sparse_query_with_bls12() {
+    use bls12_381::{Bls12, Scalar};
+    use ff::Field;
+    use group::{Curve, Group};
+    use pairing::Engine;
+
+    const SAMPLES: usize = 1 << 12;
+
+    // A witness-shaped multiexp: most exponents are zero or one, and only
+    // some of them are in the query. The window is sized by the few that are
+    // neither, which must not change the result.
+    let mut rng = rand::rng();
+    let mut density = DensityTracker::new();
+    let mut scalars = vec![];
+    let mut bases = vec![];
+    let mut expected = <Bls12 as Engine>::G1::identity();
+    for i in 0..SAMPLES {
+        let scalar = match i % 16 {
+            0 => Scalar::random(&mut rng),
+            1..=5 => Scalar::ONE,
+            _ => Scalar::ZERO,
+        };
+        density.add_element();
+        if i % 3 != 0 {
+            density.inc(i);
+            let base = <Bls12 as Engine>::G1::random(&mut rng).to_affine();
+            expected += base * scalar;
+            bases.push(base);
+        }
+        scalars.push(scalar);
+    }
+    let exponents: Arc<Vec<Exponent<Scalar>>> =
+        Arc::new(scalars.iter().map(Exponent::from).collect());
+
+    let in_buckets = exponents_in_buckets(&exponents, &density);
+    assert_eq!(
+        in_buckets,
+        (0..SAMPLES).filter(|i| i % 16 == 0 && i % 3 != 0).count()
+    );
+    assert_eq!(exponents_in_buckets(&exponents, &FullDensity), SAMPLES / 16);
+    assert!(window_size(in_buckets) < window_size(SAMPLES));
+
+    let pool = Worker::new();
+    let fast: <Bls12 as Engine>::G1 =
+        multiexp(&pool, (Arc::new(bases), 0), Arc::new(density), exponents)
+            .wait()
+            .unwrap();
+
+    assert_eq!(expected, fast);
+}
+
+#[test]
+fn test_window_size() {
+    // The rule `multiexp` has always used, on either side of each point at
+    // which it widens the window.
+    assert_eq!(window_size(0), 3);
+    assert_eq!(window_size(31), 3);
+    assert_eq!(window_size(32), 4);
+    assert_eq!(window_size(54), 4);
+    assert_eq!(window_size(55), 5);
+    assert_eq!(window_size(8_103), 9);
+    assert_eq!(window_size(8_104), 10);
+    assert_eq!(window_size(22_026), 10);
+    assert_eq!(window_size(22_027), 11);
+    assert_eq!(window_size(59_874), 11);
+    assert_eq!(window_size(59_875), 12);
+    assert_eq!(window_size(162_754), 12);
+    assert_eq!(window_size(162_755), 13);
 }

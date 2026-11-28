@@ -20,6 +20,13 @@
 //!
 //! Every operation runs in a loop long enough to time, several times over,
 //! and the fastest time is reported.
+//!
+//! The sums of one bucket are then timed in other company, because a sum
+//! allocates its working memory and what the allocator hands it depends on
+//! what the process did before: every way by itself, the ways taking turns,
+//! and every way by itself again after a large block was allocated and freed
+//! (which makes glibc keep freed memory instead of returning it). Each
+//! reports the page faults of its last sum, where the system counts them.
 
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -40,6 +47,30 @@ fn fastest(repetitions: usize, mut run: impl FnMut()) -> f64 {
         best = best.min(start.elapsed().as_secs_f64() * 1e9);
     }
     best
+}
+
+/// How many minor page faults this process has had, on Linux: the tenth
+/// field of `/proc/self/stat`, which counts every thread.
+fn minor_faults() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The second field is the name of the executable in parentheses, and
+    // may itself have spaces.
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    after_name.split_whitespace().nth(7)?.parse().ok()
+}
+
+/// One sum's time in nanoseconds and its minor page faults.
+type Run = (f64, Option<u64>);
+
+fn timed(mut run: impl FnMut()) -> Run {
+    let before = minor_faults();
+    let start = Instant::now();
+    run();
+    let nanoseconds = start.elapsed().as_secs_f64() * 1e9;
+    let faults = before
+        .zip(minor_faults())
+        .map(|(before, after)| after - before);
+    (nanoseconds, faults)
 }
 
 struct Timing {
@@ -164,7 +195,6 @@ fn main() {
         .iter()
         .fold(G1Projective::identity(), |sum, base| sum + base);
 
-    let mut sums_of_one_bucket = vec![];
     let mut ways = vec![
         ("one base at a time", None),
         ("in pairs, every pair by itself", Some(false)),
@@ -172,29 +202,64 @@ fn main() {
     if lanes {
         ways.push(("in pairs, in lanes", Some(true)));
     }
-    for (way, in_lanes) in ways {
-        let nanoseconds = fastest(repetitions, || {
-            let mut sums = [G1Projective::identity()];
-            match in_lanes {
-                None => {
-                    for base in &bases {
-                        sums[0] += base;
-                    }
-                }
-                Some(in_lanes) => {
-                    LANES_OFF.store(!in_lanes, Ordering::Relaxed);
-                    G1Projective::add_to_buckets_vartime(&mut sums, &bases, &digits);
+    let sum = |way: &str, in_lanes: Option<bool>| {
+        let mut sums = [G1Projective::identity()];
+        match in_lanes {
+            None => {
+                for base in &bases {
+                    sums[0] += base;
                 }
             }
-            assert!(sums[0] == expected, "{way}");
-        });
+            Some(in_lanes) => {
+                LANES_OFF.store(!in_lanes, Ordering::Relaxed);
+                G1Projective::add_to_buckets_vartime(&mut sums, &bases, &digits);
+            }
+        }
+        assert!(sums[0] == expected, "{way}");
+    };
+
+    // Every run of every way, by the company it was timed in.
+    let mut companies: Vec<(&str, Vec<Vec<Run>>)> = vec![];
+    let mut runs = vec![vec![]; ways.len()];
+    for (runs, &(way, in_lanes)) in runs.iter_mut().zip(&ways) {
+        for _ in 0..repetitions {
+            runs.push(timed(|| sum(way, in_lanes)));
+        }
+    }
+    companies.push(("every way by itself", runs));
+
+    let mut runs = vec![vec![]; ways.len()];
+    for _ in 0..repetitions {
+        for (runs, &(way, in_lanes)) in runs.iter_mut().zip(&ways) {
+            runs.push(timed(|| sum(way, in_lanes)));
+        }
+    }
+    companies.push(("the ways taking turns", runs));
+
+    // glibc hands a freed block of this size back to the system and, from
+    // then on, keeps smaller ones for the next allocation.
+    drop(black_box(vec![1u8; 24 << 20]));
+    let mut runs = vec![vec![]; ways.len()];
+    for (runs, &(way, in_lanes)) in runs.iter_mut().zip(&ways) {
+        for _ in 0..repetitions {
+            runs.push(timed(|| sum(way, in_lanes)));
+        }
+    }
+    companies.push((
+        "every way by itself, after 24 MB were allocated and freed",
+        runs,
+    ));
+    LANES_OFF.store(false, Ordering::Relaxed);
+
+    let best = |runs: &[Run]| runs.iter().map(|run| run.0).fold(f64::INFINITY, f64::min);
+    let mut sums_of_one_bucket = vec![];
+    for (&(way, _), runs) in ways.iter().zip(&companies[0].1) {
         eprintln!(
             "the sum of one bucket, {way}: {:.2} ns for each base",
-            nanoseconds / count as f64
+            best(runs) / count as f64
         );
-        sums_of_one_bucket.push((way, nanoseconds));
+        sums_of_one_bucket.push((way, best(runs)));
     }
-    LANES_OFF.store(false, Ordering::Relaxed);
 
     let mut report = String::new();
     writeln!(
@@ -232,6 +297,42 @@ fn main() {
         ));
     }
 
+    writeln!(report).unwrap();
+    writeln!(
+        report,
+        "| the same sum, timed in the company of | way | fastest, nanoseconds for each base | median | \
+         minor page faults of the first sum | of the last |"
+    )
+    .unwrap();
+    writeln!(report, "|---|---|---:|---:|---:|---:|").unwrap();
+    let mut json_companies = vec![];
+    let faults = |run: Option<&Run>| run.and_then(|run| run.1);
+    let shown = |faults: Option<u64>| faults.map_or(String::new(), |faults| faults.to_string());
+    let json_of =
+        |faults: Option<u64>| faults.map_or("null".to_string(), |faults| faults.to_string());
+    for (company, runs_of_ways) in &companies {
+        for (&(way, _), runs) in ways.iter().zip(runs_of_ways) {
+            let mut times: Vec<f64> = runs.iter().map(|run| run.0 / count as f64).collect();
+            times.sort_by(f64::total_cmp);
+            let (fastest, median) = (times[0], times[times.len() / 2]);
+            let (first, last) = (faults(runs.first()), faults(runs.last()));
+            writeln!(
+                report,
+                "| {company} | {way} | {fastest:.2} | {median:.2} | {} | {} |",
+                shown(first),
+                shown(last)
+            )
+            .unwrap();
+            json_companies.push(format!(
+                "{{\"company\": {company:?}, \"way\": {way:?}, \"nanoseconds_per_base\": {fastest:.4}, \
+                 \"median_nanoseconds_per_base\": {median:.4}, \"minor_faults_first\": {}, \
+                 \"minor_faults_last\": {}}}",
+                json_of(first),
+                json_of(last)
+            ));
+        }
+    }
+
     // The report goes out before any file is written, so that a path that
     // cannot be written loses nothing.
     print!("{report}");
@@ -239,9 +340,11 @@ fn main() {
         std::fs::write(
             path,
             format!(
-                "{{\"lanes\": {lanes}, \"bases\": {count}, \"operations\": [{}],\n \"one_bucket\": [{}]}}\n",
+                "{{\"lanes\": {lanes}, \"bases\": {count}, \"operations\": [{}],\n \"one_bucket\": [{}],\n \
+                 \"one_bucket_in_company\": [{}]}}\n",
                 json.join(",\n "),
-                json_sums.join(",\n ")
+                json_sums.join(",\n "),
+                json_companies.join(",\n ")
             ),
         )
         .expect("the JSON file can be written");

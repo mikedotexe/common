@@ -19,6 +19,12 @@ name: The lanes' operations by themselves (fork only)
 # The `listing` job compiles the candidate as the timings' machines compile
 # it and uploads the assembly, so that a listing made elsewhere can be held
 # against it.
+#
+# The `faults` job makes Sapling spend proofs one after another at `main`, at
+# the bucket sums in affine coordinates and at the candidate, and counts the
+# minor page faults of each proof: the bucket sums allocate their working
+# memory for every window, and the count says whether that memory comes back
+# fresh from the system every time.
 
 on:
   push:
@@ -39,6 +45,10 @@ env:
   # The second parent of the bucket-sum tooling, which the commits of this
   # tooling are on top of.
   CANDIDATE: a719ad484b0b6c00c5d35dccc8615334efb42aab
+  # `main` as the changes were made on it, and the bucket sums in affine
+  # coordinates, which the candidate is on top of.
+  MAIN: 6d54ab031bc2435a8a7cac491524faafe2b8ec59
+  AFFINE: bb642830c8c5b2454064145e0fc36c576013056c
 
 jobs:
   kernel:
@@ -144,5 +154,76 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: listing
+          path: results
+          if-no-files-found: error
+
+  faults:
+    name: page faults of proofs on ${{ matrix.runner }} sample ${{ matrix.sample }}
+    if: github.repository != 'zakura-core/common'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest]
+        sample: [1, 2, 3, 4]
+        include:
+          - { runner: ubuntu-24.04-arm, sample: 1 }
+    env:
+      RUNNER_LABEL: ${{ matrix.runner }}
+      SAMPLE: ${{ matrix.sample }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # This tooling's commits, the bucket-sum tooling, the candidate and
+          # the commits under it down to `main`.
+          fetch-depth: 24
+
+      - name: Describe the machine and the revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          lscpu | tee results/lscpu.txt
+          nproc | tee results/nproc.txt
+          model="$(sed -n 's/^Model name:[[:space:]]*//p' results/lscpu.txt | head -n1)"
+          if grep -qw avx512ifma /proc/cpuinfo; then ifma=true; else ifma=false; fi
+          echo "${ifma}" > results/avx512ifma.txt
+          for revision in "$MAIN" "$AFFINE" "$CANDIDATE"; do
+            git log -1 --format='%H %s' "$revision"
+          done | tee results/revisions.txt
+          getconf PAGESIZE | tee results/pagesize.txt
+          cat /sys/kernel/mm/transparent_hugepage/enabled | tee results/transparent-hugepages.txt || true
+          ldd --version | head -n1 | tee results/libc.txt || true
+          echo "### Page faults of proofs on ${RUNNER_LABEL} sample ${SAMPLE}: ${model}, AVX-512 IFMA: ${ifma}" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=page faults on ${RUNNER_LABEL} sample ${SAMPLE}::${model}, AVX-512 IFMA: ${ifma}"
+
+      - name: Install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update || rustup show
+          rustc -Vv | tee results/rustc.txt
+
+      - name: Make proofs and count their page faults
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/proof_faults.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/faults" \
+            "$GITHUB_WORKSPACE/.github/scripts/proof_faults.rs" "$GITHUB_WORKSPACE/results/proofs" 9 \
+            "$MAIN" "$AFFINE" "$CANDIDATE" | tee results/proof-faults.txt
+          {
+            echo
+            echo '```'
+            cat results/proof-faults.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: faults-${{ matrix.runner }}-sample-${{ matrix.sample }}
           path: results
           if-no-files-found: error

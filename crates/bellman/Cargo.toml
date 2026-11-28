@@ -58,6 +58,12 @@ required-features = ["groth16"]
 name = "slow"
 harness = false
 
+# Fork only: times `multiexp` at each window size.
+[[bench]]
+name = "multiexp_windows"
+harness = false
+required-features = ["groth16", "multicore"]
+
 [[bench]]
 name = "reusable_verify"
 harness = false

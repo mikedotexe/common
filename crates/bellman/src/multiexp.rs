@@ -292,6 +292,24 @@ fn window_size(terms: usize, num_bits: u32) -> u32 {
         .expect("the range is not empty")
 }
 
+/// Fork only: when not zero, the window size every multiexp uses, so that
+/// `benches/multiexp_windows.rs` can time each size.
+#[doc(hidden)]
+pub static WINDOW_BITS_OVERRIDE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Fork only: [`window_size`], for `benches/multiexp_windows.rs`.
+#[doc(hidden)]
+pub fn chosen_window_bits(terms: usize, num_bits: u32) -> u32 {
+    window_size(terms, num_bits)
+}
+
+/// Fork only: [`additions`], for `benches/multiexp_windows.rs`.
+#[doc(hidden)]
+pub fn modeled_additions(terms: usize, num_bits: u32, c: u32) -> u128 {
+    additions(terms, num_bits, c)
+}
+
 fn multiexp_inner<Q, D, G, S>(
     bases: S,
     density_map: D,
@@ -333,7 +351,10 @@ where
         .map(|exponent| bit_length(exponent.as_ref()))
         .max()
         .unwrap_or(0);
-    let c = window_size(term_bases.len(), num_bits);
+    let c = match WINDOW_BITS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => window_size(term_bases.len(), num_bits),
+        forced => forced,
+    };
 
     // The sum of the terms' digits in one window times their bases.
     let window_sum = |window: u32| {

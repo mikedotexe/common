@@ -65,12 +65,6 @@ MUTANTS = {
         "_mm512_srli_epi64::<12>(l[1])",
         "_mm512_srli_epi64::<13>(l[1])",
     ),
-    # The last bit of the inversion exponent.
-    "invert-exponent": (
-        KERNEL,
-        "        while bit > 0 {",
-        "        while bit > 1 {",
-    ),
     # A lane is zero only if all eight limbs are.
     "zero-test-skips-a-limb": (
         KERNEL,
@@ -107,8 +101,30 @@ MUTANTS = {
     ),
     "inversion-bridge": (
         G1,
-        "let mut acc = acc.invert().mul(&ones);",
-        "let mut acc = acc.invert();",
+        "let mut acc = invert_lanes(&acc.mul(&ones));",
+        "let mut acc = invert_lanes(&acc);",
+    ),
+    # The shared scalar inversion: each lane's inverse, from the others' products.
+    "lane-inverse-prefix": (
+        G1,
+        "        *inverse = acc * prefix;",
+        "        *inverse = acc * value;",
+    ),
+    "lane-inverse-step": (
+        G1,
+        "        *inverse = acc * prefix;\n        acc *= value;",
+        "        *inverse = acc * prefix;\n        acc *= prefix;",
+    ),
+    # A product at or above the modulus must be reduced before it is stored.
+    "output-reduction-x": (
+        G1,
+        "let x = load_lanes(p, |p| &p.x, &one).mul(&zinv).reduce().store();",
+        "let x = load_lanes(p, |p| &p.x, &one).mul(&zinv).store();",
+    ),
+    "output-reduction-y": (
+        G1,
+        "let y = load_lanes(p, |p| &p.y, &one).mul(&zinv).reduce().store();",
+        "let y = load_lanes(p, |p| &p.y, &one).mul(&zinv).store();",
     ),
     # The running inverse must drop each chunk's own z-coordinates.
     "backward-step": (

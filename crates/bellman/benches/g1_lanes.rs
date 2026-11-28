@@ -21,6 +21,11 @@
 //!   against the prototype on as many threads, each summing an equal share of
 //!   the bases.
 //!
+//! blst is a third arm of every comparison: the scalar code here is portable
+//! Rust, and blst is what hand-written assembly makes of the same additions
+//! and of a multi-scalar multiplication. Its additions are the complete ones
+//! it exports; its multi-scalar multiplication is its own, with signed digits.
+//!
 //! Arms take turns, repetition by repetition, so that a machine whose speed
 //! drifts treats them alike. Each is reported by its fastest and its median
 //! repetition.
@@ -39,6 +44,11 @@ use std::time::Instant;
 use bellman::multicore::Worker;
 use bellman::multiexp::{Exponent, FullDensity, multiexp};
 use bls12_381::{G1Affine, G1Projective, Scalar};
+use blst::{
+    BLST_ERROR, MultiPoint, blst_p1, blst_p1_add_or_double, blst_p1_add_or_double_affine,
+    blst_p1_affine, blst_p1_deserialize, blst_p1_from_affine, blst_p1_serialize,
+    blst_p1s_mult_pippenger, blst_p1s_mult_pippenger_scratch_sizeof,
+};
 use ff::{Field, PrimeField};
 use rand_core::SeedableRng;
 use rand_xorshift::XorShiftRng;
@@ -142,19 +152,123 @@ fn ifma_add(
     }
 }
 
+/// The same point for blst, by way of its uncompressed encoding.
+fn to_blst_affine(point: &G1Affine) -> blst_p1_affine {
+    let bytes = point.to_uncompressed();
+    let mut out = blst_p1_affine::default();
+    // SAFETY: the function reads the 96 bytes of `bytes` and writes `out`.
+    let status = unsafe { blst_p1_deserialize(&mut out, bytes.as_ptr()) };
+    assert!(
+        status == BLST_ERROR::BLST_SUCCESS,
+        "blst rejected the encoding of a point"
+    );
+    out
+}
+
+/// The same point for blst, with a z-coordinate that is not one: blst's own
+/// sum of two points that add up to it.
+fn to_blst(point: &G1Projective) -> blst_p1 {
+    let lift = |point: G1Affine| {
+        let mut out = blst_p1::default();
+        // SAFETY: both arguments are whole points.
+        unsafe { blst_p1_from_affine(&mut out, &to_blst_affine(&point)) };
+        out
+    };
+    let rest = lift(G1Affine::from(point - G1Projective::generator()));
+    let generator = lift(G1Affine::generator());
+    let mut out = blst_p1::default();
+    // SAFETY: all three arguments are whole points.
+    unsafe { blst_p1_add_or_double(&mut out, &rest, &generator) };
+    out
+}
+
+fn from_blst(point: &blst_p1) -> G1Affine {
+    let mut bytes = [0u8; 96];
+    // SAFETY: the function writes the 96 bytes of `bytes`.
+    unsafe { blst_p1_serialize(bytes.as_mut_ptr(), point) };
+    G1Affine::from_uncompressed(&bytes).unwrap()
+}
+
+#[inline(never)]
+fn blst_add_mixed(acc: &mut [blst_p1; LANES], rhs: &[blst_p1_affine; LANES], steps: usize) {
+    for _ in 0..steps {
+        for (acc, rhs) in acc.iter_mut().zip(rhs.iter()) {
+            let acc: *mut blst_p1 = acc;
+            // SAFETY: whole points. blst writes the sum after it has read the
+            // operands, so the sum may replace one of them.
+            unsafe { blst_p1_add_or_double_affine(acc, acc, rhs) };
+        }
+    }
+}
+
+#[inline(never)]
+fn blst_add(acc: &mut [blst_p1; LANES], rhs: &[blst_p1; LANES], steps: usize) {
+    for _ in 0..steps {
+        for (acc, rhs) in acc.iter_mut().zip(rhs.iter()) {
+            let acc: *mut blst_p1 = acc;
+            // SAFETY: as in `blst_add_mixed`.
+            unsafe { blst_p1_add_or_double(acc, acc, rhs) };
+        }
+    }
+}
+
+/// The scalars as blst reads them: 32 little-endian bytes each.
+fn scalar_bytes(scalars: &[Scalar]) -> Vec<u8> {
+    scalars
+        .iter()
+        .flat_map(|scalar| scalar.to_repr().as_ref().to_vec())
+        .collect()
+}
+
+/// The words of scratch space blst's multi-scalar multiplication asks for.
+fn blst_scratch(points: usize) -> Vec<u64> {
+    // SAFETY: the function only computes a size.
+    vec![0; unsafe { blst_p1s_mult_pippenger_scratch_sizeof(points) }.div_ceil(8)]
+}
+
+/// blst's multi-scalar multiplication on the calling thread.
+fn blst_multiexp(points: &[blst_p1_affine], scalars: &[u8], scratch: &mut [u64]) -> blst_p1 {
+    assert!(!points.is_empty() && scalars.len() == 32 * points.len());
+    assert!(scratch.len() >= blst_scratch(points.len()).len());
+    // A list of one pointer and a null one stands for an array in one piece.
+    let point_list = [points.as_ptr(), core::ptr::null()];
+    let scalar_list = [scalars.as_ptr(), core::ptr::null()];
+    let mut out = blst_p1::default();
+    // SAFETY: the lists are as blst documents them, there are `points.len()`
+    // points and as many 255-bit scalars of 32 bytes, and the scratch space is
+    // of the size blst asked for.
+    unsafe {
+        blst_p1s_mult_pippenger(
+            &mut out,
+            point_list.as_ptr(),
+            points.len(),
+            scalar_list.as_ptr(),
+            Scalar::NUM_BITS as usize,
+            scratch.as_mut_ptr(),
+        );
+    }
+    out
+}
+
 fn same_points(a: &[G1Projective; LANES], b: &[G1Projective; LANES]) -> bool {
     a.iter()
         .zip(b.iter())
         .all(|(a, b)| G1Affine::from(a) == G1Affine::from(b))
 }
 
+fn same_as_blst(a: &[blst_p1; LANES], b: &[G1Projective; LANES]) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .all(|(a, b)| from_blst(a) == G1Affine::from(b))
+}
+
 /// Nanoseconds per addition of one repetition: `run` does `steps` steps of
 /// eight additions on its own copy of the accumulators and returns them.
-fn time_additions(
-    start: &[G1Projective; LANES],
+fn time_additions<T: Copy>(
+    start: &[T; LANES],
     steps: usize,
-    run: impl FnOnce(&mut [G1Projective; LANES]),
-) -> (f64, [G1Projective; LANES]) {
+    run: impl FnOnce(&mut [T; LANES]),
+) -> (f64, [T; LANES]) {
     let mut acc = black_box(*start);
     let begin = Instant::now();
     run(&mut acc);
@@ -172,6 +286,10 @@ fn additions(ifma: bool, steps: usize, rounds: usize) -> (String, String) {
     let rhs: [G1Projective; LANES] = core::array::from_fn(|lane| points[LANES + lane]);
     let affine = affine_points(3 * LANES);
     let rhs_affine: [G1Affine; LANES] = core::array::from_fn(|lane| affine[2 * LANES + lane]);
+    let blst_start: [blst_p1; LANES] = core::array::from_fn(|lane| to_blst(&start[lane]));
+    let blst_rhs: [blst_p1; LANES] = core::array::from_fn(|lane| to_blst(&rhs[lane]));
+    let blst_rhs_affine: [blst_p1_affine; LANES] =
+        core::array::from_fn(|lane| to_blst_affine(&rhs_affine[lane]));
 
     // Before anything else: no AVX-512 instruction has run in this process.
     let mut cold_mixed = Vec::new();
@@ -191,9 +309,9 @@ fn additions(ifma: bool, steps: usize, rounds: usize) -> (String, String) {
     }
 
     // Then every arm in turn. 0: scalar, 1: IFMA staying in its own
-    // representation, 2: IFMA converting at every step.
-    let mut mixed: [Vec<f64>; 3] = Default::default();
-    let mut add: [Vec<f64>; 3] = Default::default();
+    // representation, 2: IFMA converting at every step, 3: blst.
+    let mut mixed: [Vec<f64>; 4] = Default::default();
+    let mut add: [Vec<f64>; 4] = Default::default();
     for _ in 0..rounds {
         let (time, result) = time_additions(&start, steps, |acc| {
             scalar_add_mixed(acc, black_box(&rhs_affine), steps)
@@ -204,6 +322,23 @@ fn additions(ifma: bool, steps: usize, rounds: usize) -> (String, String) {
             time_additions(&start, steps, |acc| scalar_add(acc, black_box(&rhs), steps));
         assert!(same_points(&result, &expected_add));
         add[0].push(time);
+
+        let (time, result) = time_additions(&blst_start, steps, |acc| {
+            blst_add_mixed(acc, black_box(&blst_rhs_affine), steps)
+        });
+        assert!(
+            same_as_blst(&result, &expected_mixed),
+            "blst's mixed additions disagree with the scalar ones"
+        );
+        mixed[3].push(time);
+        let (time, result) = time_additions(&blst_start, steps, |acc| {
+            blst_add(acc, black_box(&blst_rhs), steps)
+        });
+        assert!(
+            same_as_blst(&result, &expected_add),
+            "blst's additions disagree with the scalar ones"
+        );
+        add[3].push(time);
 
         #[cfg(target_arch = "x86_64")]
         if ifma {
@@ -253,9 +388,13 @@ fn additions(ifma: bool, steps: usize, rounds: usize) -> (String, String) {
     );
     let _ = writeln!(
         markdown,
-        "| | scalar, before any AVX-512 | scalar | IFMA | IFMA, converting at every step | scalar / IFMA | scalar / IFMA converting |"
+        "| | scalar, before any AVX-512 | scalar | blst | scalar / blst | IFMA | IFMA, converting at every step | \
+         scalar / IFMA | blst / IFMA | scalar / IFMA converting |"
     );
-    let _ = writeln!(markdown, "|---|---:|---:|---:|---:|---:|---:|");
+    let _ = writeln!(
+        markdown,
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    );
     let mut json = Vec::new();
     for (name, key, cold, arms) in [
         ("mixed addition", "add_mixed", &cold_mixed, &mixed),
@@ -263,24 +402,33 @@ fn additions(ifma: bool, steps: usize, rounds: usize) -> (String, String) {
     ] {
         let cold = Sample::of(cold);
         let scalar = Sample::of(&arms[0]);
+        let assembly = Sample::of(&arms[3]);
         let cell = |sample: &Sample| format!("{:.1} ({:.1})", sample.fastest, sample.median);
-        let mut row = format!("| {name} | {} | {} |", cell(&cold), cell(&scalar));
+        let mut row = format!(
+            "| {name} | {} | {} | {} | {:.2}x |",
+            cell(&cold),
+            cell(&scalar),
+            cell(&assembly),
+            scalar.fastest / assembly.fastest
+        );
         let mut entry = format!(
-            "\"{key}\": {{\"scalar_before_avx512\": {}, \"scalar\": {}",
+            "\"{key}\": {{\"scalar_before_avx512\": {}, \"scalar\": {}, \"blst\": {}",
             cold.json(),
-            scalar.json()
+            scalar.json(),
+            assembly.json()
         );
         if arms[1].is_empty() {
-            row.push_str(" | | | |");
+            row.push_str(" | | | | |");
         } else {
             let lanes = Sample::of(&arms[1]);
             let converting = Sample::of(&arms[2]);
             let _ = write!(
                 row,
-                " {} | {} | {:.2}x | {:.2}x |",
+                " {} | {} | {:.2}x | {:.2}x | {:.2}x |",
                 cell(&lanes),
                 cell(&converting),
                 scalar.fastest / lanes.fastest,
+                assembly.fastest / lanes.fastest,
                 scalar.fastest / converting.fastest
             );
             let _ = write!(
@@ -365,6 +513,9 @@ fn multiexps(ifma: bool, log_sizes: &[u32], rounds: usize) -> (String, String) {
     let bases = affine_points(largest);
     let mut rng = XorShiftRng::from_seed([0x9d; 16]);
     let scalars: Vec<Scalar> = (0..largest).map(|_| Scalar::random(&mut rng)).collect();
+    let blst_bases: Vec<blst_p1_affine> = bases.iter().map(to_blst_affine).collect();
+    let blst_scalars = scalar_bytes(&scalars);
+    let mut scratch = blst_scratch(largest);
     let pool = Worker::new();
 
     let mut markdown = String::new();
@@ -373,7 +524,7 @@ fn multiexps(ifma: bool, log_sizes: &[u32], rounds: usize) -> (String, String) {
         "### Multi-scalar multiplication on one thread\n\n\
          Random scalars, fastest (median) of {rounds} repetitions taken in turn. An addition is one into a bucket \
          or one of the two that combining a bucket takes; the IFMA columns give the time of a phase over the \
-         additions it is for.\n"
+         additions it is for. blst chooses its own window and uses signed digits.\n"
     );
     let mut json = Vec::new();
     for &log_size in log_sizes {
@@ -383,6 +534,7 @@ fn multiexps(ifma: bool, log_sizes: &[u32], rounds: usize) -> (String, String) {
             Arc::new(scalars[..n].iter().map(Exponent::from).collect());
         let chosen = bellman_window_bits(n);
         let mut bellman = Runs::new(chosen);
+        let mut assembly = Vec::new();
         #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut lanes: Vec<Runs> = if ifma {
             (chosen.saturating_sub(4).max(4)..=(chosen + 1).min(14))
@@ -400,6 +552,14 @@ fn multiexps(ifma: bool, log_sizes: &[u32], rounds: usize) -> (String, String) {
                     .unwrap();
             bellman.record(begin.elapsed().as_secs_f64(), [0.0; 4]);
             let expected = G1Affine::from(expected);
+
+            let begin = Instant::now();
+            let actual = blst_multiexp(&blst_bases[..n], &blst_scalars[..32 * n], &mut scratch);
+            assembly.push(begin.elapsed().as_secs_f64());
+            assert!(
+                from_blst(&actual) == expected,
+                "blst's multiexp disagrees with bellman at 2^{log_size} points"
+            );
 
             #[cfg(target_arch = "x86_64")]
             for runs in lanes.iter_mut() {
@@ -442,6 +602,7 @@ fn multiexps(ifma: bool, log_sizes: &[u32], rounds: usize) -> (String, String) {
         };
         let (windows, into_buckets, combining) = additions(chosen);
         let reference = Sample::of(&bellman.totals);
+        let assembly = Sample::of(&assembly);
         let _ = writeln!(markdown, "#### 2^{log_size} points\n");
         let _ = writeln!(
             markdown,
@@ -458,6 +619,13 @@ fn multiexps(ifma: bool, log_sizes: &[u32], rounds: usize) -> (String, String) {
             1e3 * reference.fastest,
             1e3 * reference.median,
             1e9 * reference.fastest / (into_buckets + combining) as f64,
+        );
+        let _ = writeln!(
+            markdown,
+            "| blst | | | {:.1} ms ({:.1}) | | | | | | {:.2}x |",
+            1e3 * assembly.fastest,
+            1e3 * assembly.median,
+            reference.fastest / assembly.fastest,
         );
         let mut entries = Vec::new();
         for runs in &lanes {
@@ -493,18 +661,22 @@ fn multiexps(ifma: bool, log_sizes: &[u32], rounds: usize) -> (String, String) {
                 .fastest
                 .total_cmp(&Sample::of(&b.totals).fastest)
         }) {
+            let fastest = Sample::of(&best.totals).fastest;
             let _ = writeln!(
                 markdown,
-                "\nFastest IFMA window: {} bits, {:.2}x bellman.",
+                "\nFastest IFMA window: {} bits, {:.2}x bellman, {:.2}x blst.",
                 best.window_bits,
-                reference.fastest / Sample::of(&best.totals).fastest
+                reference.fastest / fastest,
+                assembly.fastest / fastest
             );
         }
         let _ = writeln!(markdown);
         json.push(format!(
             "{{\"log_size\": {log_size}, \"bellman\": {{\"window_bits\": {chosen}, \"windows\": {windows}, \"milliseconds\": {}, \
-             \"bucket_additions\": {into_buckets}, \"combining_additions\": {combining}}}, \"ifma\": [{}]}}",
+             \"bucket_additions\": {into_buckets}, \"combining_additions\": {combining}}}, \
+             \"blst\": {{\"milliseconds\": {}}}, \"ifma\": [{}]}}",
             reference.scaled(1e3).json(),
+            assembly.scaled(1e3).json(),
             entries.join(", ")
         ));
     }
@@ -523,6 +695,8 @@ fn multiexps_on_every_thread(
     let bases = affine_points(largest);
     let mut rng = XorShiftRng::from_seed([0x9d; 16]);
     let scalars: Vec<Scalar> = (0..largest).map(|_| Scalar::random(&mut rng)).collect();
+    let blst_bases: Vec<blst_p1_affine> = bases.iter().map(to_blst_affine).collect();
+    let blst_scalars = scalar_bytes(&scalars);
     let pool = Worker::new();
 
     let mut markdown = String::new();
@@ -530,14 +704,15 @@ fn multiexps_on_every_thread(
         markdown,
         "### Multi-scalar multiplication on {threads} threads\n\n\
          Random scalars, fastest (median) of {rounds} repetitions taken in turn. bellman shares its windows out \
-         over its thread pool; the IFMA prototype runs on {threads} threads, each summing an equal share of the \
-         bases, at the fastest of the window sizes tried.\n"
+         over its thread pool; blst uses its own pool, of as many threads as the machine has; the IFMA prototype \
+         runs on {threads} threads, each summing an equal share of the bases, at the fastest of the window sizes \
+         tried.\n"
     );
     let _ = writeln!(
         markdown,
-        "| points | bellman | window bits | IFMA | window bits | bellman / IFMA |"
+        "| points | bellman | window bits | blst | IFMA | window bits | bellman / IFMA | blst / IFMA |"
     );
-    let _ = writeln!(markdown, "|---:|---:|---:|---:|---:|---:|");
+    let _ = writeln!(markdown, "|---:|---:|---:|---:|---:|---:|---:|---:|");
     let mut json = Vec::new();
     for &log_size in log_sizes {
         let n = 1usize << log_size;
@@ -548,6 +723,7 @@ fn multiexps_on_every_thread(
         let share = n.div_ceil(threads);
         let for_a_share = bellman_window_bits(share);
         let mut bellman = Vec::new();
+        let mut assembly = Vec::new();
         #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut lanes: Vec<(usize, Vec<f64>)> = if ifma {
             (for_a_share.saturating_sub(4).max(4)..=(for_a_share + 1).min(14))
@@ -565,6 +741,14 @@ fn multiexps_on_every_thread(
                     .unwrap();
             bellman.push(begin.elapsed().as_secs_f64());
             let expected = G1Affine::from(expected);
+
+            let begin = Instant::now();
+            let actual = blst_bases[..n].mult(&blst_scalars[..32 * n], Scalar::NUM_BITS as usize);
+            assembly.push(begin.elapsed().as_secs_f64());
+            assert!(
+                from_blst(&actual) == expected,
+                "blst's multiexp on its thread pool disagrees with bellman at 2^{log_size} points"
+            );
 
             #[cfg(target_arch = "x86_64")]
             for (bits, times) in lanes.iter_mut() {
@@ -604,6 +788,7 @@ fn multiexps_on_every_thread(
         }
 
         let reference = Sample::of(&bellman).scaled(1e3);
+        let assembly = Sample::of(&assembly).scaled(1e3);
         let cell = |sample: &Sample| format!("{:.1} ms ({:.1})", sample.fastest, sample.median);
         let samples: Vec<(usize, Sample)> = lanes
             .iter()
@@ -616,23 +801,28 @@ fn multiexps_on_every_thread(
             Some((bits, best)) => {
                 let _ = writeln!(
                     markdown,
-                    "| 2^{log_size} | {} | {chosen} | {} | {bits} | {:.2}x |",
+                    "| 2^{log_size} | {} | {chosen} | {} | {} | {bits} | {:.2}x | {:.2}x |",
                     cell(&reference),
+                    cell(&assembly),
                     cell(best),
-                    reference.fastest / best.fastest
+                    reference.fastest / best.fastest,
+                    assembly.fastest / best.fastest
                 );
             }
             None => {
                 let _ = writeln!(
                     markdown,
-                    "| 2^{log_size} | {} | {chosen} | | | |",
-                    cell(&reference)
+                    "| 2^{log_size} | {} | {chosen} | {} | | | | |",
+                    cell(&reference),
+                    cell(&assembly)
                 );
             }
         }
         json.push(format!(
-            "{{\"log_size\": {log_size}, \"bellman\": {{\"window_bits\": {chosen}, \"milliseconds\": {}}}, \"ifma\": [{}]}}",
+            "{{\"log_size\": {log_size}, \"bellman\": {{\"window_bits\": {chosen}, \"milliseconds\": {}}}, \
+             \"blst\": {{\"milliseconds\": {}}}, \"ifma\": [{}]}}",
             reference.json(),
+            assembly.json(),
             samples
                 .iter()
                 .map(|(bits, sample)| format!("{{\"window_bits\": {bits}, \"milliseconds\": {}}}", sample.json()))

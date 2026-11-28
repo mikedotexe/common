@@ -12,7 +12,7 @@ use crate::{Circuit, ConstraintSystem, Index, LinearCombination, SynthesisError,
 
 use crate::domain::{EvaluationDomain, Scalar};
 
-use crate::multiexp::{DensityTracker, FullDensity, multiexp};
+use crate::multiexp::{DensityTracker, FullDensity, multiexp_with};
 
 use crate::multicore::Worker;
 
@@ -230,7 +230,13 @@ where
         // TODO: parallelize if it's even helpful
         let a = Arc::new(a.into_iter().map(|s| s.0.into()).collect::<Vec<_>>());
 
-        multiexp(&worker, params.get_h(a.len())?, FullDensity, a)
+        multiexp_with(
+            &worker,
+            params.get_h(a.len())?,
+            FullDensity,
+            a,
+            E::g1_add_to_buckets_vartime,
+        )
     };
 
     // TODO: parallelize if it's even helpful
@@ -249,11 +255,12 @@ where
             .collect::<Vec<_>>(),
     );
 
-    let l = multiexp(
+    let l = multiexp_with(
         &worker,
         params.get_l(aux_assignment.len())?,
         FullDensity,
         aux_assignment.clone(),
+        E::g1_add_to_buckets_vartime,
     );
 
     let a_aux_density_total = prover.a_aux_density.get_total_density();
@@ -261,17 +268,19 @@ where
     let (a_inputs_source, a_aux_source) =
         params.get_a(input_assignment.len(), a_aux_density_total)?;
 
-    let a_inputs = multiexp(
+    let a_inputs = multiexp_with(
         &worker,
         a_inputs_source,
         FullDensity,
         input_assignment.clone(),
+        E::g1_add_to_buckets_vartime,
     );
-    let a_aux = multiexp(
+    let a_aux = multiexp_with(
         &worker,
         a_aux_source,
         Arc::new(prover.a_aux_density),
         aux_assignment.clone(),
+        E::g1_add_to_buckets_vartime,
     );
 
     let b_input_density = Arc::new(prover.b_input_density);
@@ -282,29 +291,38 @@ where
     let (b_g1_inputs_source, b_g1_aux_source) =
         params.get_b_g1(b_input_density_total, b_aux_density_total)?;
 
-    let b_g1_inputs = multiexp(
+    let b_g1_inputs = multiexp_with(
         &worker,
         b_g1_inputs_source,
         b_input_density.clone(),
         input_assignment.clone(),
+        E::g1_add_to_buckets_vartime,
     );
-    let b_g1_aux = multiexp(
+    let b_g1_aux = multiexp_with(
         &worker,
         b_g1_aux_source,
         b_aux_density.clone(),
         aux_assignment.clone(),
+        E::g1_add_to_buckets_vartime,
     );
 
     let (b_g2_inputs_source, b_g2_aux_source) =
         params.get_b_g2(b_input_density_total, b_aux_density_total)?;
 
-    let b_g2_inputs = multiexp(
+    let b_g2_inputs = multiexp_with(
         &worker,
         b_g2_inputs_source,
         b_input_density,
         input_assignment,
+        E::g2_add_to_buckets_vartime,
     );
-    let b_g2_aux = multiexp(&worker, b_g2_aux_source, b_aux_density, aux_assignment);
+    let b_g2_aux = multiexp_with(
+        &worker,
+        b_g2_aux_source,
+        b_aux_density,
+        aux_assignment,
+        E::g2_add_to_buckets_vartime,
+    );
 
     if bool::from(vk.delta_g1.is_identity() | vk.delta_g2.is_identity()) {
         // If this element is zero, someone is trying to perform a

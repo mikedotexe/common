@@ -59,6 +59,9 @@ mod g1;
 #[cfg(feature = "groups")]
 mod g2;
 
+#[cfg(all(feature = "groups", feature = "alloc"))]
+mod buckets;
+
 #[cfg(feature = "groups")]
 pub use g1::{G1Affine, G1Projective};
 #[cfg(feature = "groups")]

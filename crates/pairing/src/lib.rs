@@ -84,6 +84,54 @@ pub trait Engine: Sized + 'static + Clone + Sync + Send + core::fmt::Debug {
     fn g2_to_affine_vartime(point: &Self::G2) -> Self::G2Affine {
         point.to_affine()
     }
+
+    /// Adds G1 bases to buckets, as a multi-scalar multiplication does for
+    /// each window of its scalars: `bases[i]` is added to
+    /// `buckets[digits[i] - 1]` if `digits[i]` is positive, subtracted from
+    /// `buckets[-digits[i] - 1]` if it is negative, and left out if it is
+    /// zero.
+    ///
+    /// Implementations may take time that depends on the bases, on the digits
+    /// and on what the buckets hold. The caller must accept that timing
+    /// behavior. The default adds or subtracts one base at a time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bases and the digits differ in number, or if the
+    /// magnitude of a digit is greater than the number of buckets.
+    fn g1_add_to_buckets_vartime(
+        buckets: &mut [Self::G1],
+        bases: &[Self::G1Affine],
+        digits: &[i32],
+    ) {
+        add_to_buckets(buckets, bases, digits)
+    }
+
+    /// Adds G2 bases to buckets: [`Engine::g1_add_to_buckets_vartime`] for
+    /// G2, with the same timing behavior and the same panics.
+    fn g2_add_to_buckets_vartime(
+        buckets: &mut [Self::G2],
+        bases: &[Self::G2Affine],
+        digits: &[i32],
+    ) {
+        add_to_buckets(buckets, bases, digits)
+    }
+}
+
+/// Adds each base to the bucket of its digit's magnitude, or subtracts it if
+/// the digit is negative.
+fn add_to_buckets<G: PrimeCurve>(buckets: &mut [G], bases: &[G::Affine], digits: &[i32]) {
+    assert_eq!(bases.len(), digits.len());
+    for (base, &digit) in bases.iter().zip(digits) {
+        let Some(bucket) = (digit.unsigned_abs() as usize).checked_sub(1) else {
+            continue;
+        };
+        if digit > 0 {
+            buckets[bucket] += base;
+        } else {
+            buckets[bucket] -= base;
+        }
+    }
 }
 
 /// Affine representation of an elliptic curve point that can be used

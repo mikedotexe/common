@@ -292,10 +292,31 @@ fn window_size(terms: usize, num_bits: u32) -> u32 {
         .expect("the range is not empty")
 }
 
+/// Adds bases to the buckets of one window: `bases[i]` is added to
+/// `buckets[digits[i] - 1]` if `digits[i]` is positive, subtracted from
+/// `buckets[-digits[i] - 1]` if it is negative, and left out if it is zero.
+pub(crate) type AddToBuckets<G> = fn(&mut [G], &[<G as Curve>::Affine], &[i32]);
+
+/// Adds or subtracts one base at a time.
+fn add_to_buckets<G: PrimeCurve>(
+    buckets: &mut [G],
+    bases: &[<G as Curve>::Affine],
+    digits: &[i32],
+) {
+    for (base, &digit) in bases.iter().zip(digits) {
+        if digit > 0 {
+            buckets[(digit - 1) as usize].add_assign(base);
+        } else if digit < 0 {
+            buckets[(-digit - 1) as usize].sub_assign(base);
+        }
+    }
+}
+
 fn multiexp_inner<Q, D, G, S>(
     bases: S,
     density_map: D,
     exponents: Arc<Vec<Exponent<G::Scalar>>>,
+    add_to_buckets: AddToBuckets<G>,
 ) -> Result<G, SynthesisError>
 where
     for<'a> &'a Q: QueryDensity,
@@ -308,14 +329,14 @@ where
     // result as it is. Any other nonzero exponent is a term: its base goes
     // into one bucket of every window in which its digit is not zero.
     let mut source = bases.build();
-    let mut ones = G::identity();
+    let mut one_bases = vec![];
     let mut term_bases = vec![];
     let mut term_exponents = vec![];
     for (exponent, in_query) in exponents.iter().zip(density_map.as_ref().iter()) {
         if in_query {
             match exponent {
                 Exponent::Zero => source.skip(1)?,
-                Exponent::One => ones.add_assign_from_source(&mut source)?,
+                Exponent::One => one_bases.push(*source.next()?),
                 Exponent::Repr(repr) => {
                     term_bases.push(*source.next()?);
                     term_exponents.push(*repr);
@@ -323,8 +344,15 @@ where
             }
         }
     }
+
+    // The bases whose exponent is one are a bucket of their own.
+    let sum_of_ones = || {
+        let mut sum = [G::identity()];
+        add_to_buckets(&mut sum, &one_bases, &vec![1; one_bases.len()]);
+        sum[0]
+    };
     if term_bases.is_empty() {
-        return Ok(ones);
+        return Ok(sum_of_ones());
     }
 
     // The windows cover the longest exponent, whatever the field's size.
@@ -337,19 +365,15 @@ where
 
     // The sum of the terms' digits in one window times their bases.
     let window_sum = |window: u32| {
-        let mut buckets = vec![G::identity(); bucket_count(num_bits, c, window)];
-
         // Sort the bases into buckets by the magnitude of their digits,
         // subtracting those whose digit is negative.
         let start = (c * window) as usize;
-        for (base, exponent) in term_bases.iter().zip(term_exponents.iter()) {
-            let digit = signed_digit(exponent.as_ref(), start, c as usize);
-            if digit > 0 {
-                buckets[(digit - 1) as usize].add_assign(base);
-            } else if digit < 0 {
-                buckets[(-digit - 1) as usize].sub_assign(base);
-            }
-        }
+        let digits = term_exponents
+            .iter()
+            .map(|exponent| signed_digit(exponent.as_ref(), start, c as usize))
+            .collect::<Vec<_>>();
+        let mut buckets = vec![G::identity(); bucket_count(num_bits, c, window)];
+        add_to_buckets(&mut buckets, &term_bases, &digits);
 
         // Summation by parts
         // e.g. 3a + 2b + 1c = a +
@@ -364,10 +388,19 @@ where
         acc
     };
 
-    let parts = (0..window_count(num_bits, c))
+    // One part for each window, and one more for the ones.
+    let windows = window_count(num_bits, c);
+    let mut parts = (0..windows + 1)
         .into_par_iter()
-        .map(window_sum)
+        .map(|part| {
+            if part < windows {
+                window_sum(part)
+            } else {
+                sum_of_ones()
+            }
+        })
         .collect::<Vec<_>>();
+    let ones = parts.pop().expect("there is a part for the ones");
 
     let terms = parts.into_iter().rev().fold(G::identity(), |acc, part| {
         (0..c).fold(acc, |acc, _| acc.double()) + part
@@ -391,6 +424,25 @@ where
     G::Scalar: PrimeField,
     S: SourceBuilder<<G as Curve>::Affine>,
 {
+    multiexp_with(pool, bases, density_map, exponents, add_to_buckets)
+}
+
+/// [`multiexp`], with `add_to_buckets` to add the bases of each window to
+/// their buckets: a group may have a faster way than one base at a time.
+pub(crate) fn multiexp_with<Q, D, G, S>(
+    pool: &Worker,
+    bases: S,
+    density_map: D,
+    exponents: Arc<Vec<Exponent<G::Scalar>>>,
+    add_to_buckets: AddToBuckets<G>,
+) -> Waiter<Result<G, SynthesisError>>
+where
+    for<'a> &'a Q: QueryDensity,
+    D: Send + Sync + 'static + Clone + AsRef<Q>,
+    G: PrimeCurve,
+    G::Scalar: PrimeField,
+    S: SourceBuilder<<G as Curve>::Affine>,
+{
     if let Some(query_size) = density_map.as_ref().get_query_size() {
         // If the density map has a known query size, it should not be
         // inconsistent with the number of exponents.
@@ -398,7 +450,7 @@ where
         assert!(query_size == exponents.len());
     }
 
-    pool.compute(move || multiexp_inner(bases, density_map, exponents))
+    pool.compute(move || multiexp_inner(bases, density_map, exponents, add_to_buckets))
 }
 
 #[cfg(feature = "pairing")]
@@ -638,18 +690,140 @@ fn naive_g1(
     )
 }
 
+/// The multiexp of bases in G1, which must come out the same whether the
+/// bases are added to buckets one at a time or as the engine adds them.
 #[cfg(all(test, feature = "pairing"))]
 fn multiexp_g1(
     bases: &[bls12_381::G1Affine],
     exponents: &[bls12_381::Scalar],
 ) -> Result<bls12_381::G1Projective, SynthesisError> {
-    multiexp(
-        &Worker::new(),
-        (Arc::new(bases.to_vec()), 0),
-        FullDensity,
-        Arc::new(exponents.iter().map(Exponent::from).collect()),
-    )
-    .wait()
+    use pairing::Engine;
+
+    let with = |add_to_buckets| {
+        multiexp_with(
+            &Worker::new(),
+            (Arc::new(bases.to_vec()), 0),
+            FullDensity,
+            Arc::new(exponents.iter().map(Exponent::from).collect()),
+            add_to_buckets,
+        )
+        .wait()
+    };
+    let one_at_a_time = with(add_to_buckets);
+    let engine = with(bls12_381::Bls12::g1_add_to_buckets_vartime);
+    match (&one_at_a_time, &engine) {
+        (Ok(one_at_a_time), Ok(engine)) => assert_eq!(one_at_a_time, engine),
+        (one_at_a_time, engine) => {
+            assert_eq!(format!("{one_at_a_time:?}"), format!("{engine:?}"))
+        }
+    }
+    engine
+}
+
+/// The engine's buckets in G2, and in G1 with enough terms for every window
+/// to be summed in affine coordinates.
+#[cfg(feature = "pairing")]
+#[test]
+fn test_buckets_of_the_engine() {
+    use bls12_381::{Bls12, G1Affine, G1Projective, G2Affine, G2Projective, Scalar};
+    use ff::Field;
+    use group::{Curve, Group};
+    use pairing::Engine;
+
+    let mut rng = rand::rng();
+
+    let step = G1Projective::random(&mut rng);
+    let bases: Vec<G1Affine> = (1..=3000u64)
+        .map(|i| (step * Scalar::from(i)).to_affine())
+        .collect();
+    let exponents: Vec<Scalar> = (0..bases.len()).map(|_| Scalar::random(&mut rng)).collect();
+    assert_eq!(
+        multiexp_g1(&bases, &exponents).unwrap(),
+        naive_g1(&bases, &exponents)
+    );
+
+    let step = G2Projective::random(&mut rng);
+    let bases: Vec<G2Affine> = (1..=400u64)
+        .map(|i| (step * Scalar::from(i)).to_affine())
+        .collect();
+    for size in [1, 63, 64, 65, 400] {
+        // Every third base is the one before it, and every fifth exponent
+        // the negative of the one before it, so that bases meet in buckets
+        // as themselves and as their negatives.
+        let mut bases = bases[..size].to_vec();
+        let mut exponents: Vec<Scalar> = (0..size).map(|_| Scalar::random(&mut rng)).collect();
+        for i in 1..size {
+            if i % 3 == 0 {
+                bases[i] = bases[i - 1];
+                exponents[i] = if i % 5 == 0 {
+                    -exponents[i - 1]
+                } else {
+                    exponents[i - 1]
+                };
+            }
+        }
+        let naive = bases
+            .iter()
+            .zip(&exponents)
+            .fold(G2Projective::identity(), |acc, (base, exponent)| {
+                acc + base * exponent
+            });
+        let buckets: [AddToBuckets<G2Projective>; 2] =
+            [add_to_buckets, Bls12::g2_add_to_buckets_vartime];
+        for add_to_buckets in buckets {
+            let sum = multiexp_with(
+                &Worker::new(),
+                (Arc::new(bases.clone()), 0),
+                FullDensity,
+                Arc::new(exponents.iter().map(Exponent::from).collect()),
+                add_to_buckets,
+            )
+            .wait()
+            .unwrap();
+            assert_eq!(sum, naive, "{size} bases");
+        }
+    }
+}
+
+/// Exponents of one, in numbers that the engine sums in affine coordinates:
+/// alone, and among zeros and terms.
+#[cfg(feature = "pairing")]
+#[test]
+fn test_many_exponents_of_one() {
+    use bls12_381::{G1Affine, G1Projective, Scalar};
+    use ff::Field;
+    use group::{Curve, Group};
+
+    let mut rng = rand::rng();
+    let step = G1Projective::random(&mut rng);
+    let mut bases: Vec<G1Affine> = (1..=1000u64)
+        .map(|i| (step * Scalar::from(i)).to_affine())
+        .collect();
+    // Three of a base in a row, or a base on either side of its negative, so
+    // that among the ones a base meets itself and a base meets its negative.
+    for i in (10..bases.len() - 1).step_by(10) {
+        bases[i] = if i % 20 == 0 {
+            bases[i - 1]
+        } else {
+            -bases[i - 1]
+        };
+        bases[i + 1] = bases[i - 1];
+    }
+
+    let ones = vec![Scalar::ONE; bases.len()];
+    assert_eq!(multiexp_g1(&bases, &ones).unwrap(), naive_g1(&bases, &ones));
+
+    let mixed: Vec<Scalar> = (0..bases.len())
+        .map(|i| match i % 4 {
+            0 => Scalar::ZERO,
+            1 | 2 => Scalar::ONE,
+            _ => Scalar::random(&mut rng),
+        })
+        .collect();
+    assert_eq!(
+        multiexp_g1(&bases, &mixed).unwrap(),
+        naive_g1(&bases, &mixed)
+    );
 }
 
 #[cfg(feature = "pairing")]

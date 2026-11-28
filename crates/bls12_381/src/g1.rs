@@ -173,6 +173,57 @@ where
 impl_binops_additive!(G1Projective, G1Affine);
 impl_binops_additive_specify_output!(G1Affine, G1Projective, G1Projective);
 
+#[cfg(feature = "alloc")]
+impl crate::buckets::BucketPoint for G1Affine {
+    type Coordinate = Fp;
+    type Sum = G1Projective;
+
+    fn coordinates(&self) -> Option<(Fp, Fp)> {
+        if bool::from(self.infinity) {
+            None
+        } else {
+            Some((self.x, self.y))
+        }
+    }
+
+    fn add_coordinates(sum: &mut G1Projective, x: Fp, y: Fp) {
+        if bool::from(sum.is_identity()) {
+            *sum = G1Projective { x, y, z: Fp::one() };
+        } else {
+            *sum = sum.add_mixed(&G1Affine {
+                x,
+                y,
+                infinity: Choice::from(0u8),
+            });
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl G1Projective {
+    /// Adds bases to buckets, as a multi-scalar multiplication does for each
+    /// window of its scalars: `bases[i]` is added to `buckets[digits[i] - 1]`
+    /// if `digits[i]` is positive, subtracted from `buckets[-digits[i] - 1]`
+    /// if it is negative, and left out if it is zero.
+    ///
+    /// The bases of each bucket are added to one another in affine
+    /// coordinates, with one field inversion shared among many additions. The
+    /// time taken depends on the digits and on which bases meet in a bucket.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bases and the digits differ in number, or if the
+    /// magnitude of a digit is greater than the number of buckets.
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "groups", feature = "alloc"))))]
+    pub fn add_to_buckets_vartime(
+        buckets: &mut [G1Projective],
+        bases: &[G1Affine],
+        digits: &[i32],
+    ) {
+        crate::buckets::add_to_buckets_vartime(buckets, bases, digits)
+    }
+}
+
 const B: Fp = Fp::from_raw_unchecked([
     0xaa27_0000_000c_fff3,
     0x53cc_0032_fc34_000a,

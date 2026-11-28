@@ -1059,6 +1059,24 @@ impl Engine for Bls12 {
     fn g2_to_affine_vartime(point: &Self::G2) -> Self::G2Affine {
         point.to_affine_vartime()
     }
+
+    #[cfg(feature = "alloc")]
+    fn g1_add_to_buckets_vartime(
+        buckets: &mut [Self::G1],
+        bases: &[Self::G1Affine],
+        digits: &[i32],
+    ) {
+        G1Projective::add_to_buckets_vartime(buckets, bases, digits)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn g2_add_to_buckets_vartime(
+        buckets: &mut [Self::G2],
+        bases: &[Self::G2Affine],
+        digits: &[i32],
+    ) {
+        G2Projective::add_to_buckets_vartime(buckets, bases, digits)
+    }
 }
 
 impl pairing::MillerLoopResult for MillerLoopResult {

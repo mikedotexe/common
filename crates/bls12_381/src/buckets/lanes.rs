@@ -237,8 +237,8 @@ fn residue_below_5p<V: Lanes>(lanes: &V) -> V {
 /// after.
 ///
 /// Returns `false`, with nothing changed, if the two points of some pair have
-/// the same `x`. Such a pair is a doubling, or it cancels, and the caller
-/// knows what to do with either.
+/// the same `x`. Such a pair is a doubling, or it cancels: the caller takes
+/// it out of its bucket and asks again.
 ///
 /// # The shared inversion
 ///

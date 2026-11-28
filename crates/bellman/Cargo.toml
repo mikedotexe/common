@@ -50,6 +50,11 @@ name = "batch"
 harness = false
 
 [[bench]]
+name = "g1_lanes"
+harness = false
+required-features = ["multicore"]
+
+[[bench]]
 name = "prepared_batch"
 harness = false
 required-features = ["groth16"]

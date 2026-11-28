@@ -1872,7 +1872,7 @@ fn test_batch_normalize() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 #[allow(unsafe_code)]
-fn test_invert_lanes() {
+fn test_invert_lanes_avx512ifma() {
     use rand_core::SeedableRng;
 
     if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512ifma")) {

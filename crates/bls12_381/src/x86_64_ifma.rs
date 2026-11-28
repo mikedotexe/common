@@ -322,7 +322,8 @@ mod tests {
         available
     }
 
-    /// Eight elements per vector: edge values, then random ones.
+    /// Eight elements per vector: edge values, a single nonzero limb in a
+    /// different position in each lane, then random ones.
     fn vectors() -> std::vec::Vec<[Fp; LANES]> {
         let mut rng = rand_xorshift::XorShiftRng::from_seed([0x52; 16]);
         let minus_one = -Fp::one();
@@ -342,7 +343,14 @@ mod tests {
             MODULUS[5],
         ]);
 
-        let mut out = std::vec![edge];
+        // Lane `i` is `2^(52 * i)`: only limb `i` of its radix-2^52 form is set.
+        let one_limb: [Fp; LANES] = core::array::from_fn(|lane| {
+            let mut value = [0u64; 6];
+            value[52 * lane / 64] = 1 << (52 * lane % 64);
+            Fp::from_raw_unchecked(value)
+        });
+
+        let mut out = std::vec![edge, one_limb];
         for _ in 0..64 {
             out.push(core::array::from_fn(|_| {
                 Fp::try_from_rng(&mut rng).unwrap()

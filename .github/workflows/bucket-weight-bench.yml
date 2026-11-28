@@ -1,0 +1,370 @@
+name: Windows sized by what a base costs (fork only)
+
+# Times the `sapling-spend-prove` benchmark of zakura-sapling-crypto at two
+# revisions on GitHub-hosted runners: a control and a candidate. This is
+# tooling for the fork the changes are developed in, not part of any change.
+#
+# The candidate is the commit below this one. It lets the engine say how many
+# bases its bucket sums add in the time of one addition in the group, and
+# sizes the windows of a multiexp by that. It is on top of the bucket sums of
+# G1 in the lanes of AVX-512 IFMA. Two comparisons:
+#
+# - `weight`: the candidate against the commit below it;
+# - `stack`: the candidate against `main`, so every change together.
+#
+# Each job builds both revisions on its own machine and runs the two
+# executables in the order control, candidate, candidate, control, so a
+# machine is only ever compared with itself. Hosted runners are a mix of CPU
+# models and only some have AVX-512 IFMA, so the job runs several times;
+# `.github/scripts/abba.py` documents the protocol and writes every sample.
+# A machine without the lanes chooses the windows it chose before, so it
+# should show no change for `weight`.
+#
+# Each job first runs the candidate's tests of the bucket sums and of the
+# multiexp on its own CPU.
+#
+# The `proof-bytes` jobs make three proofs from fixed randomness at `main`
+# and at the candidate, and require the bytes of both to be the bytes that
+# `main` printed on another machine: a window does not change a proof.
+#
+# The `emulated` job runs the tests under Intel SDE as a CPU that has the
+# lanes and as one that does not, so that their result does not depend on
+# which machines were drawn, and then requires the tests to fail on each of a
+# set of deliberate defects, each on the kind of CPU that can catch it.
+
+on:
+  push:
+    branches:
+      - bench/bellman-multiexp-bucket-weight
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bucket-weight-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CANDIDATE: 5b38463855d785b562ad8253a494536216bb4a34
+  # The commit below the candidate: the bucket sums of G1 in lanes.
+  LANES: a719ad484b0b6c00c5d35dccc8615334efb42aab
+  # `main` as the changes were made on it.
+  MAIN: 6d54ab031bc2435a8a7cac491524faafe2b8ec59
+  PACKAGE: zakura-sapling-crypto
+  BENCH: circuit
+  # Rounds of control, candidate, candidate, control. A process with one
+  # thread spends several minutes generating the circuit's parameters before
+  # it measures anything, so that arm gets one round.
+  ROUNDS_ONE_THREAD: 1
+  ROUNDS_ALL_THREADS: 2
+  # Of the three proofs that `.github/scripts/proof_bytes.rs` prints: what
+  # `main` printed on an Apple M1 Max.
+  PROOFS_SHA256: 9114f2b4b255b350e989c43eea6de88a26b13ee299c92f8e52868e1fae82c22f
+  SDE_URL: https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz
+  SDE_SHA256: f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0
+
+jobs:
+  measure:
+    name: ${{ matrix.comparison }} on ${{ matrix.runner }} sample ${{ matrix.sample }}
+    if: github.repository != 'zakura-core/common'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        comparison: [weight]
+        runner: [ubuntu-latest]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        include:
+          - { comparison: weight, runner: ubuntu-24.04-arm, sample: 1 }
+          - { comparison: stack, runner: ubuntu-latest, sample: 1 }
+          - { comparison: stack, runner: ubuntu-latest, sample: 2 }
+          - { comparison: stack, runner: ubuntu-latest, sample: 3 }
+          - { comparison: stack, runner: ubuntu-latest, sample: 4 }
+          - { comparison: stack, runner: ubuntu-latest, sample: 5 }
+          - { comparison: stack, runner: ubuntu-latest, sample: 6 }
+    env:
+      RUNNER_LABEL: ${{ matrix.runner }}
+      SAMPLE: ${{ matrix.sample }}
+      COMPARISON: ${{ matrix.comparison }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # This commit, the eight commits of the changes and `main`, with
+          # room to spare.
+          fetch-depth: 14
+
+      - name: Describe the machine and the two revisions
+        id: cpu
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          if [[ "${COMPARISON}" == weight ]]; then control="$LANES"; else control="$MAIN"; fi
+          echo "control=${control}" >> "$GITHUB_OUTPUT"
+          test "$(git rev-parse HEAD~1)" = "$CANDIDATE"
+          lscpu | tee results/lscpu.txt
+          nproc | tee results/nproc.txt
+          model="$(sed -n 's/^Model name:[[:space:]]*//p' results/lscpu.txt | head -n1)"
+          if grep -qw avx512ifma /proc/cpuinfo; then ifma=true; else ifma=false; fi
+          echo "${ifma}" > results/avx512ifma.txt
+          echo "ifma=${ifma}" >> "$GITHUB_OUTPUT"
+          {
+            echo "control $(git log -1 --format='%H %s' "${control}")"
+            echo "candidate $(git log -1 --format='%H %s' "$CANDIDATE")"
+            echo "tooling $(git log -1 --format='%H %s' HEAD)"
+          } | tee results/revisions.txt
+          git diff --stat "${control}" "$CANDIDATE" | tee results/diffstat.txt
+          echo "### ${COMPARISON} on ${RUNNER_LABEL} sample ${SAMPLE}: ${model}, $(cat results/nproc.txt) threads, AVX-512 IFMA: ${ifma}" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=${COMPARISON} on ${RUNNER_LABEL} sample ${SAMPLE}::${model}, AVX-512 IFMA: ${ifma}"
+
+      - name: Install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update || rustup show
+          rustc -Vv | tee results/rustc.txt
+
+      - name: Run the candidate's tests of the sums and of the multiexp on this CPU
+        shell: bash
+        env:
+          IFMA: ${{ steps.cpu.outputs.ifma }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
+          (cd "$RUNNER_TEMP/candidate" && CARGO_TARGET_DIR="$RUNNER_TEMP/candidate-target" \
+            cargo test --locked -p zakura-bls12-381 --lib --all-features -- --nocapture --test-threads 1 buckets test_bases_per_addition) 2>&1 | tee results/tests-sums.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' results/tests-sums.log
+          if grep -q 'skipped: this CPU lacks' results/tests-sums.log; then skipped=true; else skipped=false; fi
+          echo "the tests of the AVX-512 code skipped themselves: ${skipped}" | tee -a results/avx512ifma.txt
+          if [[ "${IFMA}" == true && "${skipped}" == true ]]; then
+            echo "::error::the tests of the AVX-512 code skipped themselves on a CPU that reports AVX-512 IFMA"
+            exit 1
+          fi
+          if [[ "${IFMA}" == false && "${skipped}" == false && "$(uname -m)" == x86_64 ]]; then
+            echo "::error::the tests of the AVX-512 code ran on a CPU that does not report AVX-512 IFMA"
+            exit 1
+          fi
+          (cd "$RUNNER_TEMP/candidate" && CARGO_TARGET_DIR="$RUNNER_TEMP/candidate-target" \
+            cargo test --locked -p zakura-bellman --lib --all-features -- multiexp:: groth16::) 2>&1 | tee results/tests-multiexp.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' results/tests-multiexp.log
+          git worktree remove --force "$RUNNER_TEMP/candidate"
+          rm -rf "$RUNNER_TEMP/candidate-target"
+
+      - name: Measure with one Rayon thread
+        shell: bash
+        env:
+          CONTROL: ${{ steps.cpu.outputs.control }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/abba.py --control "$CONTROL" --candidate "$CANDIDATE" \
+            --package "$PACKAGE" --bench "$BENCH" --threads 1 --rounds "$ROUNDS_ONE_THREAD" \
+            --out results/one-thread --work "$RUNNER_TEMP/abba"
+          cat results/one-thread/abba.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Measure with every thread
+        shell: bash
+        env:
+          CONTROL: ${{ steps.cpu.outputs.control }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/abba.py --control "$CONTROL" --candidate "$CANDIDATE" \
+            --package "$PACKAGE" --bench "$BENCH" --rounds "$ROUNDS_ALL_THREADS" \
+            --out results/all-threads --work "$RUNNER_TEMP/abba"
+          cat results/all-threads/abba.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Drop the executables from the results
+        if: always()
+        shell: bash
+        run: rm -rf results/*/bin
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: abba-${{ matrix.comparison }}-${{ matrix.runner }}-sample-${{ matrix.sample }}
+          path: results
+          if-no-files-found: error
+
+  proof-bytes:
+    name: The same proofs on ${{ matrix.runner }} sample ${{ matrix.sample }}
+    if: github.repository != 'zakura-core/common'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest]
+        sample: [1, 2, 3, 4, 5]
+        include:
+          - { runner: ubuntu-24.04-arm, sample: 1 }
+    env:
+      RUNNER_LABEL: ${{ matrix.runner }}
+      SAMPLE: ${{ matrix.sample }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 14
+
+      - name: Describe the machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          lscpu | tee results/lscpu.txt
+          model="$(sed -n 's/^Model name:[[:space:]]*//p' results/lscpu.txt | head -n1)"
+          if grep -qw avx512ifma /proc/cpuinfo; then ifma=true; else ifma=false; fi
+          echo "${ifma}" > results/avx512ifma.txt
+          rustup toolchain install --no-self-update || rustup show
+          rustc -Vv | tee results/rustc.txt
+          echo "### The same proofs on ${RUNNER_LABEL} sample ${SAMPLE}: ${model}, AVX-512 IFMA: ${ifma}" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=proofs on ${RUNNER_LABEL} sample ${SAMPLE}::${model}, AVX-512 IFMA: ${ifma}"
+
+      - name: Make three proofs at `main` and at the candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/proof_bytes.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proof-bytes" \
+            "$GITHUB_WORKSPACE/.github/scripts/proof_bytes.rs" "$GITHUB_WORKSPACE/results" "$MAIN" "$CANDIDATE" \
+            | tee results/proof-bytes.txt
+          sed 's/^/    /' results/proof-bytes.txt >> "$GITHUB_STEP_SUMMARY"
+          test "$(grep -c ": 3 proofs, SHA-256 ${PROOFS_SHA256}\$" results/proof-bytes.txt)" = 2
+
+      - name: Upload the proofs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proof-bytes-${{ matrix.runner }}-sample-${{ matrix.sample }}
+          path: results
+          if-no-files-found: error
+
+  emulated:
+    name: The candidate's tests and deliberate defects under Intel SDE
+    if: github.repository != 'zakura-core/common'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update || rustup show
+          rustc -Vv
+          lscpu | sed -n 's/^Model name:[[:space:]]*//p'
+          mkdir -p results
+
+      - name: Build the candidate's tests
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
+          cd "$RUNNER_TEMP/candidate"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo test --locked -p zakura-bls12-381 --lib --all-features --no-run --message-format=json > "$RUNNER_TEMP/curve.json"
+          curve="$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "bls12_381") | .executable' "$RUNNER_TEMP/curve.json")"
+          test -x "${curve}"
+          echo "curve=${curve}" >> "$GITHUB_OUTPUT"
+          cargo test --locked -p zakura-bellman --lib --all-features --no-run --message-format=json > "$RUNNER_TEMP/bellman.json"
+          bellman="$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "bellman") | .executable' "$RUNNER_TEMP/bellman.json")"
+          test -x "${bellman}"
+          echo "bellman=${bellman}" >> "$GITHUB_OUTPUT"
+
+      - name: Run every test of both crates on this CPU
+        shell: bash
+        env:
+          CURVE: ${{ steps.build.outputs.curve }}
+          BELLMAN: ${{ steps.build.outputs.bellman }}
+        run: |
+          set -euo pipefail
+          "${CURVE}" --nocapture 2>&1 | tee results/tests-curve-this-cpu.log | tail -n 5
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' results/tests-curve-this-cpu.log
+          "${BELLMAN}" 2>&1 | tee results/tests-bellman-this-cpu.log | tail -n 5
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' results/tests-bellman-this-cpu.log
+
+      - name: Fetch Intel SDE
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 --output "${RUNNER_TEMP}/sde.tar.xz" "${SDE_URL}"
+          echo "${SDE_SHA256}  ${RUNNER_TEMP}/sde.tar.xz" | sha256sum --check
+          mkdir "${RUNNER_TEMP}/sde"
+          tar --extract --file "${RUNNER_TEMP}/sde.tar.xz" --directory "${RUNNER_TEMP}/sde" --strip-components 1
+          # SDE attaches to the program it runs.
+          sudo sysctl --write kernel.yama.ptrace_scope=0
+
+      - name: Run the tests as an Ice Lake server, which has the lanes
+        shell: bash
+        env:
+          CURVE: ${{ steps.build.outputs.curve }}
+          BELLMAN: ${{ steps.build.outputs.bellman }}
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/sde/sde64" -icx -- "${CURVE}" buckets test_bases_per_addition --nocapture --test-threads 1 2>&1 | tee results/tests-curve-icx.log
+          if grep -q 'skipped: this CPU lacks' results/tests-curve-icx.log; then
+            echo "::error::the tests of the AVX-512 code skipped themselves under emulation"
+            exit 1
+          fi
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' results/tests-curve-icx.log
+          start=$SECONDS
+          "${RUNNER_TEMP}/sde/sde64" -icx -- "${BELLMAN}" multiexp:: groth16::tests:: 2>&1 | tee results/tests-bellman-icx.log
+          echo "seconds: $((SECONDS - start))" | tee -a results/tests-bellman-icx.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' results/tests-bellman-icx.log
+          {
+            echo "### Tests under Intel SDE as an Ice Lake server (\`-icx\`)"
+            grep -hE '^test |^test result|^seconds' results/tests-curve-icx.log results/tests-bellman-icx.log | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the tests as a Skylake server, which lacks them
+        shell: bash
+        env:
+          CURVE: ${{ steps.build.outputs.curve }}
+        run: |
+          set -euo pipefail
+          "${RUNNER_TEMP}/sde/sde64" -skx -- "${CURVE}" buckets test_bases_per_addition --nocapture --test-threads 1 2>&1 | tee results/tests-curve-skx.log
+          if ! grep -q 'skipped: this CPU lacks' results/tests-curve-skx.log; then
+            echo "::error::the tests of the AVX-512 code ran as a CPU without AVX-512 IFMA"
+            exit 1
+          fi
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' results/tests-curve-skx.log
+          {
+            echo "### Tests under Intel SDE as a Skylake server (\`-skx\`)"
+            grep -E '^test |^test result' results/tests-curve-skx.log | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check that the tests fail on each deliberate defect
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/weight_mutants.py check "$RUNNER_TEMP/candidate"
+          status=0
+          python3 .github/scripts/weight_mutants.py run "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/target" anywhere \
+            | tee results/defects-anywhere.txt || status=$?
+          python3 .github/scripts/weight_mutants.py run "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/target" with-lanes \
+            -- "${RUNNER_TEMP}/sde/sde64" -icx -- | tee results/defects-with-lanes.txt || status=$?
+          python3 .github/scripts/weight_mutants.py run "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/target" without-lanes \
+            -- "${RUNNER_TEMP}/sde/sde64" -skx -- | tee results/defects-without-lanes.txt || status=$?
+          {
+            echo "### Deliberate defects"
+            echo
+            cat results/defects-anywhere.txt results/defects-with-lanes.txt results/defects-without-lanes.txt | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "${status}"
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: emulated-tests
+          path: results
+          if-no-files-found: error

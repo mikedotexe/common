@@ -1,0 +1,119 @@
+name: A/B/B/A benchmark (fork only)
+
+# Times the `sapling-spend-prove` benchmark of zakura-sapling-crypto at two
+# revisions on GitHub-hosted runners: the commit a change is based on (the
+# control) and the change itself (the candidate). This is tooling for the fork
+# the change is developed in, not part of the change: the branch that carries
+# it is the base, then the change, then this commit.
+#
+# Each job builds both revisions on its own machine and runs the two
+# executables in the order control, candidate, candidate, control, so a
+# machine is only ever compared with itself. Hosted runners are a mix of CPU
+# models, so the job runs several times; `.github/scripts/abba.py` documents
+# the protocol and writes every sample.
+
+on:
+  push:
+    branches:
+      - bench/bellman-multiexp-window
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: abba-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  CONTROL: HEAD~2
+  CANDIDATE: HEAD~1
+  PACKAGE: zakura-sapling-crypto
+  BENCH: circuit
+  # Rounds of control, candidate, candidate, control. A process with one
+  # thread spends several minutes generating the circuit's parameters before
+  # it measures anything, so that arm gets one round.
+  ROUNDS_ONE_THREAD: 1
+  ROUNDS_ALL_THREADS: 2
+
+jobs:
+  measure:
+    name: ${{ matrix.runner }} sample ${{ matrix.sample }}
+    if: github.repository != 'zakura-core/common'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          - { runner: ubuntu-24.04-arm, sample: 1 }
+          - { runner: ubuntu-24.04-arm, sample: 2 }
+          - { runner: ubuntu-24.04-arm, sample: 3 }
+          - { runner: ubuntu-24.04-arm, sample: 4 }
+    env:
+      RUNNER_LABEL: ${{ matrix.runner }}
+      SAMPLE: ${{ matrix.sample }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The control, the candidate and this tooling.
+          fetch-depth: 3
+
+      - name: Describe the machine and the two revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          lscpu | tee results/lscpu.txt
+          nproc | tee results/nproc.txt
+          model="$(sed -n 's/^Model name:[[:space:]]*//p' results/lscpu.txt | head -n1)"
+          {
+            echo "control $(git log -1 --format='%H %s' "$CONTROL")"
+            echo "candidate $(git log -1 --format='%H %s' "$CANDIDATE")"
+          } | tee results/revisions.txt
+          git diff --stat "$CONTROL" "$CANDIDATE" | tee results/diffstat.txt
+          echo "### ${RUNNER_LABEL} sample ${SAMPLE}: ${model}, $(cat results/nproc.txt) threads" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=${RUNNER_LABEL} sample ${SAMPLE}::${model}"
+
+      - name: Install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update || rustup show
+          rustc -Vv | tee results/rustc.txt
+
+      - name: Measure with one Rayon thread
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/abba.py --control "$CONTROL" --candidate "$CANDIDATE" \
+            --package "$PACKAGE" --bench "$BENCH" --threads 1 --rounds "$ROUNDS_ONE_THREAD" \
+            --out results/one-thread --work "$RUNNER_TEMP/abba"
+          cat results/one-thread/abba.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Measure with every thread
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/abba.py --control "$CONTROL" --candidate "$CANDIDATE" \
+            --package "$PACKAGE" --bench "$BENCH" --rounds "$ROUNDS_ALL_THREADS" \
+            --out results/all-threads --work "$RUNNER_TEMP/abba"
+          cat results/all-threads/abba.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Drop the executables from the results
+        if: always()
+        shell: bash
+        run: rm -rf results/*/bin
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: abba-${{ matrix.runner }}-sample-${{ matrix.sample }}
+          path: results
+          if-no-files-found: error

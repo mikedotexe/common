@@ -58,6 +58,11 @@ name = "hash_to_curve_g2"
 required-features = ["experimental"]
 
 [[bench]]
+name = "batch_normalize"
+harness = false
+required-features = ["groups"]
+
+[[bench]]
 name = "groups"
 harness = false
 required-features = ["groups"]

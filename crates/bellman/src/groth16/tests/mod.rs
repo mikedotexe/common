@@ -5,6 +5,9 @@ use self::dummy_engine::*;
 
 use std::marker::PhantomData;
 use std::ops::{AddAssign, MulAssign, SubAssign};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use pairing::Engine;
 
 use crate::{Circuit, ConstraintSystem, SynthesisError};
 
@@ -427,6 +430,80 @@ fn zero_coeff_test(one_var: bool) {
     let pf = create_proof(&m, &pk, r, s).unwrap();
     let pvk = prepare_verifying_key(&pk.vk);
     verify_proof(&pvk, &pf, &[]).unwrap();
+}
+
+/// [`DummyEngine`] again, counting how often it is asked what an addition
+/// costs.
+#[derive(Clone, Debug)]
+struct CountingEngine;
+
+static ASKED_OF_G1: AtomicUsize = AtomicUsize::new(0);
+static ASKED_OF_G2: AtomicUsize = AtomicUsize::new(0);
+
+impl Engine for CountingEngine {
+    type Fr = Fr;
+    type G1 = Fr;
+    type G1Affine = Fr;
+    type G2 = Fr;
+    type G2Affine = Fr;
+    type Gt = Fr;
+
+    fn pairing(p: &Self::G1Affine, q: &Self::G2Affine) -> Self::Gt {
+        DummyEngine::pairing(p, q)
+    }
+
+    fn g1_bases_per_addition() -> u32 {
+        ASKED_OF_G1.fetch_add(1, Ordering::Relaxed);
+        3
+    }
+
+    fn g2_bases_per_addition() -> u32 {
+        ASKED_OF_G2.fetch_add(1, Ordering::Relaxed);
+        5
+    }
+}
+
+/// The prover asks the engine what an addition costs for each of its
+/// multiexps, six in G1 and two in G2, and the answer leaves the proof as it
+/// is.
+#[test]
+fn test_the_prover_asks_what_an_addition_costs() {
+    let [alpha, beta, gamma, delta, tau] = [48577, 22580, 53332, 5481, 3673].map(Fr::from);
+    let (r, s) = (Fr::from(27134), Fr::from(17146));
+    let circuit = |a, b| XorDemo::<Fr> {
+        a,
+        b,
+        _marker: PhantomData,
+    };
+
+    let params = generate_parameters::<CountingEngine, _>(
+        circuit(None, None),
+        Fr::ONE,
+        Fr::ONE,
+        alpha,
+        beta,
+        gamma,
+        delta,
+        tau,
+    )
+    .unwrap();
+    let proof = create_proof(circuit(Some(true), Some(false)), &params, r, s).unwrap();
+    assert_eq!(ASKED_OF_G1.load(Ordering::Relaxed), 6);
+    assert_eq!(ASKED_OF_G2.load(Ordering::Relaxed), 2);
+
+    let params = generate_parameters::<DummyEngine, _>(
+        circuit(None, None),
+        Fr::ONE,
+        Fr::ONE,
+        alpha,
+        beta,
+        gamma,
+        delta,
+        tau,
+    )
+    .unwrap();
+    let same = create_proof(circuit(Some(true), Some(false)), &params, r, s).unwrap();
+    assert_eq!((proof.a, proof.b, proof.c), (same.a, same.b, same.c));
 }
 
 #[test]

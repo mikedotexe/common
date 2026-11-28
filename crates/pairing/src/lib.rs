@@ -116,6 +116,24 @@ pub trait Engine: Sized + 'static + Clone + Sync + Send + core::fmt::Debug {
     ) {
         add_to_buckets(buckets, bases, digits)
     }
+
+    /// How many G1 bases [`Engine::g1_add_to_buckets_vartime`] adds to
+    /// buckets in about the time that one addition in G1 takes. A
+    /// multi-scalar multiplication adds its buckets up with additions in G1,
+    /// so it weighs a bucket against a base by this number when it chooses
+    /// how many buckets to have.
+    ///
+    /// The default is 1, for the default of one base at a time.
+    fn g1_bases_per_addition() -> u32 {
+        1
+    }
+
+    /// How many G2 bases [`Engine::g2_add_to_buckets_vartime`] adds to
+    /// buckets in about the time that one addition in G2 takes:
+    /// [`Engine::g1_bases_per_addition`] for G2.
+    fn g2_bases_per_addition() -> u32 {
+        1
+    }
 }
 
 /// Adds each base to the bucket of its digit's magnitude, or subtracts it if

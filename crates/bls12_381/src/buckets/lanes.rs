@@ -451,6 +451,18 @@ pub(crate) fn add_pairs_of_fp(
     }
 }
 
+/// Whether this CPU has lanes for [`add_pairs_of_fp`] to add in.
+pub(crate) fn on_this_cpu() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::avx512ifma::Cpu::detect().is_some()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// The AVX-512 IFMA kernel's arithmetic in plain integers, limb for limb, so
 /// that it gives the same limbs. It also insists on what the kernel only
 /// asks for: every condition on an operand is asserted.

@@ -1077,6 +1077,11 @@ impl Engine for Bls12 {
     ) {
         G2Projective::add_to_buckets_vartime(buckets, bases, digits)
     }
+
+    #[cfg(feature = "alloc")]
+    fn g1_bases_per_addition() -> u32 {
+        G1Projective::bases_per_addition()
+    }
 }
 
 impl pairing::MillerLoopResult for MillerLoopResult {
@@ -1477,6 +1482,21 @@ fn test_buckets_are_those_of_the_default() {
         Bls12::g2_add_to_buckets_vartime,
         Defaults::g2_add_to_buckets_vartime,
     );
+}
+
+/// The default of [`Engine`] adds one base in the time of an addition, as it
+/// adds one base at a time. The engine says what its sums of G1 say, and
+/// keeps the default for G2, whose sums have no lanes.
+#[cfg(feature = "alloc")]
+#[test]
+fn test_bases_per_addition() {
+    assert_eq!(Defaults::g1_bases_per_addition(), 1);
+    assert_eq!(Defaults::g2_bases_per_addition(), 1);
+    assert_eq!(
+        Bls12::g1_bases_per_addition(),
+        G1Projective::bases_per_addition()
+    );
+    assert_eq!(Bls12::g2_bases_per_addition(), 1);
 }
 
 #[cfg(feature = "alloc")]

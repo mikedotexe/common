@@ -136,6 +136,17 @@ pub(crate) trait BucketPoint: Copy {
 /// the memory that the sorted points take.
 const CHUNK: usize = 16384;
 
+/// How many bases of G1 [`add_to_buckets_vartime`] adds in about the time
+/// that one addition of two points takes: 4 where the pairs are added in
+/// lanes, and 1 where every pair is added by itself.
+///
+/// These are the numbers with which a multi-scalar multiplication chose the
+/// fastest windows when every window size was timed. The two times divided
+/// would say more: a sum has costs that do not grow with its bases.
+pub(crate) fn bases_of_g1_per_addition() -> u32 {
+    if lanes::on_this_cpu() { 4 } else { 1 }
+}
+
 /// Adds bases into buckets: `bases[i]` is added to `sums[digits[i] - 1]` if
 /// `digits[i]` is positive, subtracted from `sums[-digits[i] - 1]` if it is
 /// negative, and left out if it is zero.
@@ -851,6 +862,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A sum of G1 is said to add four bases in the time of an addition
+    /// exactly where the pairs of a level are added in lanes.
+    #[test]
+    fn four_bases_to_an_addition_where_the_lanes_add() {
+        let mut points: Vec<(Fp, Fp)> = multiples::<G1Projective>(64)
+            .iter()
+            .map(|point| point.coordinates().expect("no multiple is at infinity"))
+            .collect();
+        let (starts, mut lens) = ([0], [points.len()]);
+        let mut scratch = lanes::FpScratch::default();
+        let in_lanes = testing::in_the_way(Way::ThisCpu, || {
+            Fp::add_pairs(&mut points, &starts, &mut lens, &mut scratch)
+        });
+        assert_eq!(lens, [if in_lanes { 32 } else { 64 }]);
+        assert_eq!(bases_of_g1_per_addition(), if in_lanes { 4 } else { 1 });
     }
 
     /// The lanes hand back a level in which two points share an `x`. Once the

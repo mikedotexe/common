@@ -222,6 +222,19 @@ impl G1Projective {
     ) {
         crate::buckets::add_to_buckets_vartime(buckets, bases, digits)
     }
+
+    /// How many bases [`G1Projective::add_to_buckets_vartime`] adds to
+    /// buckets in about the time that one addition of two points takes, for
+    /// a caller that weighs buckets against bases, as a multi-scalar
+    /// multiplication does when it chooses its windows.
+    ///
+    /// It is 4 on an x86-64 CPU with AVX-512 IFMA, where the bases of a
+    /// bucket are added to one another eight pairs at a time, and 1 on any
+    /// other.
+    #[cfg_attr(docsrs, doc(cfg(all(feature = "groups", feature = "alloc"))))]
+    pub fn bases_per_addition() -> u32 {
+        crate::buckets::bases_of_g1_per_addition()
+    }
 }
 
 const B: Fp = Fp::from_raw_unchecked([

@@ -236,6 +236,7 @@ where
             FullDensity,
             a,
             E::g1_add_to_buckets_vartime,
+            E::g1_bases_per_addition(),
         )
     };
 
@@ -261,6 +262,7 @@ where
         FullDensity,
         aux_assignment.clone(),
         E::g1_add_to_buckets_vartime,
+        E::g1_bases_per_addition(),
     );
 
     let a_aux_density_total = prover.a_aux_density.get_total_density();
@@ -274,6 +276,7 @@ where
         FullDensity,
         input_assignment.clone(),
         E::g1_add_to_buckets_vartime,
+        E::g1_bases_per_addition(),
     );
     let a_aux = multiexp_with(
         &worker,
@@ -281,6 +284,7 @@ where
         Arc::new(prover.a_aux_density),
         aux_assignment.clone(),
         E::g1_add_to_buckets_vartime,
+        E::g1_bases_per_addition(),
     );
 
     let b_input_density = Arc::new(prover.b_input_density);
@@ -297,6 +301,7 @@ where
         b_input_density.clone(),
         input_assignment.clone(),
         E::g1_add_to_buckets_vartime,
+        E::g1_bases_per_addition(),
     );
     let b_g1_aux = multiexp_with(
         &worker,
@@ -304,6 +309,7 @@ where
         b_aux_density.clone(),
         aux_assignment.clone(),
         E::g1_add_to_buckets_vartime,
+        E::g1_bases_per_addition(),
     );
 
     let (b_g2_inputs_source, b_g2_aux_source) =
@@ -315,6 +321,7 @@ where
         b_input_density,
         input_assignment,
         E::g2_add_to_buckets_vartime,
+        E::g2_bases_per_addition(),
     );
     let b_g2_aux = multiexp_with(
         &worker,
@@ -322,6 +329,7 @@ where
         b_aux_density,
         aux_assignment,
         E::g2_add_to_buckets_vartime,
+        E::g2_bases_per_addition(),
     );
 
     if bool::from(vk.delta_g1.is_identity() | vk.delta_g2.is_identity()) {

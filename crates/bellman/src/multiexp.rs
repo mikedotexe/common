@@ -268,27 +268,33 @@ fn bucket_count(num_bits: u32, c: u32, window: u32) -> usize {
     1 << above.min(c - 1)
 }
 
-/// The number of additions a multiexp of `terms` exponents of up to `num_bits`
-/// bits makes with `c`-bit windows: in each window, one for each exponent and
-/// two for each bucket, however few of the buckets were added into.
-fn additions(terms: usize, num_bits: u32, c: u32) -> u128 {
+/// What a multiexp of `terms` exponents of up to `num_bits` bits costs with
+/// `c`-bit windows, counted in bases added to buckets. Each window adds one
+/// base for each exponent, and makes two additions in the group for each
+/// bucket, however few of the buckets were added into. One addition in the
+/// group takes about as long as adding `bases_per_addition` bases.
+fn additions(terms: usize, num_bits: u32, c: u32, bases_per_addition: u32) -> u128 {
     let windows = window_count(num_bits, c);
     let buckets: u128 = (0..windows)
         .map(|window| bucket_count(num_bits, c, window) as u128)
         .sum();
-    u128::from(windows) * terms as u128 + 2 * buckets
+    u128::from(windows) * terms as u128 + 2 * u128::from(bases_per_addition) * buckets
 }
 
 /// The window size, in bits, for a multiexp in which `terms` exponents of up
-/// to `num_bits` bits reach a bucket: the one that takes the fewest
-/// additions, and the narrowest of those if several do.
+/// to `num_bits` bits reach a bucket, and in which `bases_per_addition` bases
+/// are added to buckets in about the time of one addition in the group: the
+/// one that costs the least, and the narrowest of those if several do.
 ///
 /// Exponents that are zero, one or outside the query cost a window nothing,
 /// so they do not count: a witness is mostly zeros and ones, and the window
 /// that would suit all of its exponents is too wide for the rest.
-fn window_size(terms: usize, num_bits: u32) -> u32 {
+fn window_size(terms: usize, num_bits: u32, bases_per_addition: u32) -> u32 {
+    // Zero would make every bucket free, and the widest window has eight
+    // million of them.
+    let bases_per_addition = bases_per_addition.max(1);
     (1..=MAX_WINDOW_BITS)
-        .min_by_key(|&c| additions(terms, num_bits, c))
+        .min_by_key(|&c| additions(terms, num_bits, c, bases_per_addition))
         .expect("the range is not empty")
 }
 
@@ -317,6 +323,7 @@ fn multiexp_inner<Q, D, G, S>(
     density_map: D,
     exponents: Arc<Vec<Exponent<G::Scalar>>>,
     add_to_buckets: AddToBuckets<G>,
+    bases_per_addition: u32,
 ) -> Result<G, SynthesisError>
 where
     for<'a> &'a Q: QueryDensity,
@@ -361,7 +368,7 @@ where
         .map(|exponent| bit_length(exponent.as_ref()))
         .max()
         .unwrap_or(0);
-    let c = window_size(term_bases.len(), num_bits);
+    let c = window_size(term_bases.len(), num_bits, bases_per_addition);
 
     // The sum of the terms' digits in one window times their bases.
     let window_sum = |window: u32| {
@@ -424,17 +431,20 @@ where
     G::Scalar: PrimeField,
     S: SourceBuilder<<G as Curve>::Affine>,
 {
-    multiexp_with(pool, bases, density_map, exponents, add_to_buckets)
+    multiexp_with(pool, bases, density_map, exponents, add_to_buckets, 1)
 }
 
 /// [`multiexp`], with `add_to_buckets` to add the bases of each window to
-/// their buckets: a group may have a faster way than one base at a time.
+/// their buckets: a group may have a faster way than one base at a time. The
+/// windows are sized for a way that adds `bases_per_addition` bases in about
+/// the time of one addition in the group.
 pub(crate) fn multiexp_with<Q, D, G, S>(
     pool: &Worker,
     bases: S,
     density_map: D,
     exponents: Arc<Vec<Exponent<G::Scalar>>>,
     add_to_buckets: AddToBuckets<G>,
+    bases_per_addition: u32,
 ) -> Waiter<Result<G, SynthesisError>>
 where
     for<'a> &'a Q: QueryDensity,
@@ -450,7 +460,15 @@ where
         assert!(query_size == exponents.len());
     }
 
-    pool.compute(move || multiexp_inner(bases, density_map, exponents, add_to_buckets))
+    pool.compute(move || {
+        multiexp_inner(
+            bases,
+            density_map,
+            exponents,
+            add_to_buckets,
+            bases_per_addition,
+        )
+    })
 }
 
 #[cfg(feature = "pairing")]
@@ -536,7 +554,7 @@ fn test_sparse_query_with_bls12() {
         Arc::new(scalars.iter().map(Exponent::from).collect());
 
     let terms = (0..SAMPLES).filter(|i| i % 16 == 0 && i % 3 != 0).count();
-    assert!(window_size(terms, Scalar::NUM_BITS) < window_size(SAMPLES, Scalar::NUM_BITS));
+    assert!(window_size(terms, Scalar::NUM_BITS, 1) < window_size(SAMPLES, Scalar::NUM_BITS, 1));
 
     let pool = Worker::new();
     let fast: <Bls12 as Engine>::G1 =
@@ -631,39 +649,60 @@ fn test_bits() {
 
 #[test]
 fn test_window_size() {
-    // No other window takes fewer additions, and no narrower one as few.
-    for num_bits in [0, 1, 2, 3, 64, 127, 128, 254, 255, 256, 381] {
-        for terms in
-            (0..200).chain((8..=26).flat_map(|log| [(1usize << log) - 1, 1 << log, 3 << (log - 1)]))
-        {
-            let chosen = window_size(terms, num_bits);
-            assert!((1..=MAX_WINDOW_BITS).contains(&chosen));
-            for c in 1..=MAX_WINDOW_BITS {
-                let (best, other) = (
-                    additions(terms, num_bits, chosen),
-                    additions(terms, num_bits, c),
-                );
-                assert!(best <= other);
-                assert!(best < other || chosen <= c);
+    // No other window costs less, and no narrower one as little, whatever an
+    // addition in the group costs.
+    for bases_per_addition in [1, 2, 4, 7, 1000] {
+        for num_bits in [0, 1, 2, 3, 64, 127, 128, 254, 255, 256, 381] {
+            for terms in (0..200)
+                .chain((8..=26).flat_map(|log| [(1usize << log) - 1, 1 << log, 3 << (log - 1)]))
+            {
+                let chosen = window_size(terms, num_bits, bases_per_addition);
+                assert!((1..=MAX_WINDOW_BITS).contains(&chosen));
+                for c in 1..=MAX_WINDOW_BITS {
+                    let (best, other) = (
+                        additions(terms, num_bits, chosen, bases_per_addition),
+                        additions(terms, num_bits, c, bases_per_addition),
+                    );
+                    assert!(best <= other);
+                    assert!(best < other || chosen <= c);
+                }
             }
+        }
+
+        // More terms never narrow the window.
+        let mut previous = 1;
+        for terms in (1..=4096).chain((13..=26).map(|log| 1 << log)) {
+            let chosen = window_size(terms, 255, bases_per_addition);
+            assert!(chosen >= previous, "{terms} terms");
+            previous = chosen;
         }
     }
 
-    // More terms never narrow the window.
-    let mut previous = 1;
-    for terms in (1..=4096).chain((13..=26).map(|log| 1 << log)) {
-        let chosen = window_size(terms, 255);
-        assert!(chosen >= previous, "{terms} terms");
-        previous = chosen;
+    // A dearer addition in the group never widens the window, and one that
+    // is said to cost nothing is taken to cost a base.
+    for terms in (0..3000).chain([9_265, 15_880, 28_609, 131_071, 1 << 20, 1 << 26]) {
+        let mut previous = MAX_WINDOW_BITS;
+        for bases_per_addition in [1, 2, 3, 4, 5, 8, 16, 100] {
+            let chosen = window_size(terms, 255, bases_per_addition);
+            assert!(chosen <= previous, "{terms} terms");
+            previous = chosen;
+        }
+        assert_eq!(window_size(terms, 255, 0), window_size(terms, 255, 1));
     }
 
     // The multiexps of a Sapling spend proof: the quotient's coefficients,
     // then the witness with the exponents that reach buckets in each query.
-    assert_eq!(window_size(131_071, 255), 13);
-    assert_eq!(window_size(28_609, 255), 12);
-    assert_eq!(window_size(15_880, 255), 11);
-    assert_eq!(window_size(9_265, 255), 10);
-    assert_eq!(window_size(7, 255), 3);
+    assert_eq!(window_size(131_071, 255, 1), 13);
+    assert_eq!(window_size(28_609, 255, 1), 12);
+    assert_eq!(window_size(15_880, 255, 1), 11);
+    assert_eq!(window_size(9_265, 255, 1), 10);
+    assert_eq!(window_size(7, 255, 1), 3);
+    // The same where four bases are added in the time of an addition.
+    assert_eq!(window_size(131_071, 255, 4), 12);
+    assert_eq!(window_size(28_609, 255, 4), 10);
+    assert_eq!(window_size(15_880, 255, 4), 10);
+    assert_eq!(window_size(9_265, 255, 4), 9);
+    assert_eq!(window_size(7, 255, 4), 2);
 
     // A window of `c` bits has `2^(c-1)` buckets but for the last, which has
     // one for each value of the bits left over and of the carry into them.
@@ -673,8 +712,14 @@ fn test_window_size() {
     assert_eq!(window_count(255, 15), 18);
     assert_eq!(bucket_count(255, 15, 17), 1);
     assert_eq!(
-        additions(131_071, 255, 13),
+        additions(131_071, 255, 13, 1),
         20 * 131_071 + 2 * (19 * 4_096 + 256)
+    );
+    assert_eq!(window_count(255, 12), 22);
+    assert_eq!(bucket_count(255, 12, 21), 1 << 3);
+    assert_eq!(
+        additions(131_071, 255, 12, 4),
+        22 * 131_071 + 2 * 4 * (21 * 2_048 + 8)
     );
 }
 
@@ -691,7 +736,9 @@ fn naive_g1(
 }
 
 /// The multiexp of bases in G1, which must come out the same whether the
-/// bases are added to buckets one at a time or as the engine adds them.
+/// bases are added to buckets one at a time or as the engine adds them, and
+/// whatever an addition in the group is said to cost: the engine says 1 or 4,
+/// by the CPU.
 #[cfg(all(test, feature = "pairing"))]
 fn multiexp_g1(
     bases: &[bls12_381::G1Affine],
@@ -699,24 +746,29 @@ fn multiexp_g1(
 ) -> Result<bls12_381::G1Projective, SynthesisError> {
     use pairing::Engine;
 
-    let with = |add_to_buckets| {
+    let with = |add_to_buckets, bases_per_addition| {
         multiexp_with(
             &Worker::new(),
             (Arc::new(bases.to_vec()), 0),
             FullDensity,
             Arc::new(exponents.iter().map(Exponent::from).collect()),
             add_to_buckets,
+            bases_per_addition,
         )
         .wait()
     };
-    let one_at_a_time = with(add_to_buckets);
-    let engine = with(bls12_381::Bls12::g1_add_to_buckets_vartime);
-    match (&one_at_a_time, &engine) {
-        (Ok(one_at_a_time), Ok(engine)) => assert_eq!(one_at_a_time, engine),
-        (one_at_a_time, engine) => {
-            assert_eq!(format!("{one_at_a_time:?}"), format!("{engine:?}"))
+    let one_at_a_time = with(add_to_buckets, 1);
+    let engine = with(bls12_381::Bls12::g1_add_to_buckets_vartime, 1);
+    let narrower = with(bls12_381::Bls12::g1_add_to_buckets_vartime, 4);
+    for other in [&engine, &narrower] {
+        match (&one_at_a_time, other) {
+            (Ok(one_at_a_time), Ok(other)) => assert_eq!(one_at_a_time, other),
+            (one_at_a_time, other) => {
+                assert_eq!(format!("{one_at_a_time:?}"), format!("{other:?}"))
+            }
         }
     }
+    assert!([1, 4].contains(&bls12_381::Bls12::g1_bases_per_addition()));
     engine
 }
 
@@ -768,21 +820,77 @@ fn test_buckets_of_the_engine() {
             .fold(G2Projective::identity(), |acc, (base, exponent)| {
                 acc + base * exponent
             });
-        let buckets: [AddToBuckets<G2Projective>; 2] =
-            [add_to_buckets, Bls12::g2_add_to_buckets_vartime];
-        for add_to_buckets in buckets {
+        let buckets: [(AddToBuckets<G2Projective>, u32); 3] = [
+            (add_to_buckets, 1),
+            (
+                Bls12::g2_add_to_buckets_vartime,
+                Bls12::g2_bases_per_addition(),
+            ),
+            (Bls12::g2_add_to_buckets_vartime, 4),
+        ];
+        for (add_to_buckets, bases_per_addition) in buckets {
             let sum = multiexp_with(
                 &Worker::new(),
                 (Arc::new(bases.clone()), 0),
                 FullDensity,
                 Arc::new(exponents.iter().map(Exponent::from).collect()),
                 add_to_buckets,
+                bases_per_addition,
             )
             .wait()
             .unwrap();
             assert_eq!(sum, naive, "{size} bases");
         }
     }
+}
+
+/// The windows are sized by what an addition in the group is said to cost:
+/// the buckets that reach `add_to_buckets` are those of the window that
+/// [`window_size`] chooses for that cost.
+#[cfg(feature = "pairing")]
+#[test]
+fn test_windows_follow_the_cost_of_an_addition() {
+    use bls12_381::{G1Affine, G1Projective, Scalar};
+    use ff::Field;
+    use group::{Curve, Group};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static MOST_BUCKETS: AtomicUsize = AtomicUsize::new(0);
+    fn recording(buckets: &mut [G1Projective], bases: &[G1Affine], digits: &[i32]) {
+        MOST_BUCKETS.fetch_max(buckets.len(), Ordering::Relaxed);
+        add_to_buckets(buckets, bases, digits);
+    }
+
+    // One base for every term, so that the sum is one multiplication. The
+    // first exponent has every one of the field's bits.
+    let mut rng = rand::rng();
+    let base = G1Projective::random(&mut rng).to_affine();
+    let bases = Arc::new(vec![base; 2000]);
+    let mut exponents: Vec<Scalar> = (0..bases.len()).map(|_| Scalar::random(&mut rng)).collect();
+    exponents[0] = -Scalar::ONE;
+    let expected = base * exponents.iter().sum::<Scalar>();
+
+    let mut windows = vec![];
+    for bases_per_addition in [1, 4, 64] {
+        MOST_BUCKETS.store(0, Ordering::Relaxed);
+        let sum = multiexp_with(
+            &Worker::new(),
+            (bases.clone(), 0),
+            FullDensity,
+            Arc::new(exponents.iter().map(Exponent::from).collect()),
+            recording,
+            bases_per_addition,
+        )
+        .wait()
+        .unwrap();
+        assert_eq!(sum, expected);
+
+        let c = window_size(bases.len(), Scalar::NUM_BITS, bases_per_addition);
+        assert_eq!(MOST_BUCKETS.load(Ordering::Relaxed), 1 << (c - 1));
+        windows.push(c);
+    }
+    // Three costs and three windows, or this would say nothing.
+    assert!(windows[0] > windows[1] && windows[1] > windows[2]);
 }
 
 /// Exponents of one, in numbers that the engine sums in affine coordinates:
@@ -909,13 +1017,17 @@ fn test_every_kind_of_exponent_and_size() {
         }
     }
 
-    // Sizes on either side of each change of window.
+    // Sizes on either side of each change of window, for either cost of an
+    // addition in the group.
     let bases: Vec<G1Affine> = (0..700)
         .map(|_| G1Projective::random(&mut rng).to_affine())
         .collect();
-    let mut previous = 0;
+    let mut previous = (0, 0);
     for size in 1..=bases.len() {
-        let window = window_size(size, Scalar::NUM_BITS);
+        let window = (
+            window_size(size, Scalar::NUM_BITS, 1),
+            window_size(size, Scalar::NUM_BITS, 4),
+        );
         if window == previous && size % 97 != 0 {
             continue;
         }

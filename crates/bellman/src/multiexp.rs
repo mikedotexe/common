@@ -15,7 +15,7 @@ use rayon::prelude::*;
 #[cfg(not(feature = "multicore"))]
 use crate::multicore::FakeParallelIterator;
 
-use super::{SynthesisError, le_bit};
+use super::SynthesisError;
 
 /// An object that builds a source of bases.
 pub trait SourceBuilder<G: PrimeCurveAffine>: Send + Sync + 'static + Clone {
@@ -174,12 +174,6 @@ impl DensityTracker {
     }
 }
 
-enum ChunkedExponent {
-    Zero,
-    One,
-    Chunks(Vec<u64>),
-}
-
 /// An exponent
 pub enum Exponent<F: PrimeField> {
     Zero,
@@ -206,37 +200,102 @@ impl<F: PrimeField> From<F> for Exponent<F> {
     }
 }
 
-impl<F: PrimeField> Exponent<F> {
-    /// Splits the exponent into `c`-bit windows, starting with the least
-    /// significant, covering its `F::NUM_BITS` bits.
-    fn chunks(&self, c: usize) -> ChunkedExponent {
-        match self {
-            Self::Zero => ChunkedExponent::Zero,
-            Self::One => ChunkedExponent::One,
-            Self::Repr(repr) => ChunkedExponent::Chunks(
-                (0..F::NUM_BITS as usize)
-                    .step_by(c)
-                    .map(|start| window(repr.as_ref(), start, c))
-                    .collect(),
-            ),
-        }
-    }
+/// The widest window `window_size` considers. A wider one takes fewer
+/// additions only with more than 400 million terms.
+const MAX_WINDOW_BITS: u32 = 24;
+
+/// The number of bits of the little-endian `repr`: one more than the position
+/// of its highest set bit, or zero if it has none.
+fn bit_length(repr: &[u8]) -> u32 {
+    repr.iter()
+        .rposition(|&byte| byte != 0)
+        .map_or(0, |top| 8 * top as u32 + 8 - repr[top].leading_zeros())
 }
 
-/// The `c`-bit window of the little-endian `repr` that starts at bit `start`.
+/// Bits `start..start + len` of the little-endian `repr`, for `len` up to 57.
 /// Bits past the end of `repr` read as zero.
-fn window(repr: &[u8], start: usize, c: usize) -> u64 {
-    debug_assert!(c < 64);
-    (start..(start + c).min(repr.len() * 8))
-        .rev()
-        .fold(0, |acc, bit| (acc << 1) | u64::from(le_bit(repr, bit)))
+fn bits(repr: &[u8], start: usize, len: usize) -> u64 {
+    debug_assert!(len <= 57);
+    let first = start / 8;
+    let mut word = [0; 8];
+    if first < repr.len() {
+        let bytes = (repr.len() - first).min(8);
+        word[..bytes].copy_from_slice(&repr[first..first + bytes]);
+    }
+    (u64::from_le_bytes(word) >> (start % 8)) & ((1 << len) - 1)
+}
+
+/// The signed digit of an exponent in the `c`-bit window that starts at bit
+/// `start`, a multiple of `c`.
+///
+/// With `b[i]` the exponent's bits and `b[-1] = 0`, the digit is
+///
+/// ```text
+/// b[start - 1] + b[start] + 2 b[start + 1] + ... + 2^(c-2) b[start + c - 2]
+///     - 2^(c-1) b[start + c - 1]
+/// ```
+///
+/// which lies between `-2^(c-1)` and `2^(c-1)`. A window's top bit counts
+/// `-2^(c-1)` in its own digit and `+1` in the next one, which is `+2^c` at
+/// this window's weight, so the digits times their weights `2^start` sum to
+/// the exponent, provided the last window's top bit lies past the exponent's
+/// bits.
+fn signed_digit(repr: &[u8], start: usize, c: usize) -> i32 {
+    // `c + 1` bits, the lowest of which is `b[start - 1]`.
+    let around = if start == 0 {
+        bits(repr, 0, c) << 1
+    } else {
+        bits(repr, start - 1, c + 1)
+    };
+    let top = around >> c;
+    (around.div_ceil(2) as i32) - ((top as i32) << c)
+}
+
+/// The number of `c`-bit windows of signed digits that exponents of up to
+/// `num_bits` bits need: enough for the last window's top bit to lie past
+/// every exponent, so that no last digit is negative.
+fn window_count(num_bits: u32, c: u32) -> u32 {
+    num_bits / c + 1
+}
+
+/// The number of buckets of window `window`: one for each magnitude a digit
+/// can take.
+///
+/// That is `2^(c-1)`, except in the last window, which holds only the bits
+/// that the longest exponent has above the earlier windows.
+fn bucket_count(num_bits: u32, c: u32, window: u32) -> usize {
+    let above = num_bits.saturating_sub(c * window);
+    1 << above.min(c - 1)
+}
+
+/// The number of additions a multiexp of `terms` exponents of up to `num_bits`
+/// bits makes with `c`-bit windows: in each window, one for each exponent and
+/// two for each bucket, however few of the buckets were added into.
+fn additions(terms: usize, num_bits: u32, c: u32) -> u128 {
+    let windows = window_count(num_bits, c);
+    let buckets: u128 = (0..windows)
+        .map(|window| bucket_count(num_bits, c, window) as u128)
+        .sum();
+    u128::from(windows) * terms as u128 + 2 * buckets
+}
+
+/// The window size, in bits, for a multiexp in which `terms` exponents of up
+/// to `num_bits` bits reach a bucket: the one that takes the fewest
+/// additions, and the narrowest of those if several do.
+///
+/// Exponents that are zero, one or outside the query cost a window nothing,
+/// so they do not count: a witness is mostly zeros and ones, and the window
+/// that would suit all of its exponents is too wide for the rest.
+fn window_size(terms: usize, num_bits: u32) -> u32 {
+    (1..=MAX_WINDOW_BITS)
+        .min_by_key(|&c| additions(terms, num_bits, c))
+        .expect("the range is not empty")
 }
 
 fn multiexp_inner<Q, D, G, S>(
     bases: S,
     density_map: D,
     exponents: Arc<Vec<Exponent<G::Scalar>>>,
-    c: u32,
 ) -> Result<G, SynthesisError>
 where
     for<'a> &'a Q: QueryDensity,
@@ -245,47 +304,50 @@ where
     G::Scalar: PrimeField,
     S: SourceBuilder<<G as Curve>::Affine>,
 {
-    // Perform this region of the multiexp
-    let this = move |bases: S,
-                     density_map: D,
-                     exponents: Arc<Vec<ChunkedExponent>>,
-                     chunk: usize|
-          -> Result<_, SynthesisError> {
-        // Accumulate the result
-        let mut acc = G::identity();
-
-        // Build a source for the bases
-        let mut bases = bases.build();
-
-        // Create space for the buckets
-        let mut buckets = vec![G::identity(); (1 << c) - 1];
-
-        // only the first round uses this
-        let handle_trivial = chunk == 0;
-
-        // Sort the bases into buckets
-        for (exp, density) in exponents.iter().zip(density_map.as_ref().iter()) {
-            if density {
-                match exp {
-                    ChunkedExponent::Zero => bases.skip(1)?,
-                    ChunkedExponent::One => {
-                        if handle_trivial {
-                            acc.add_assign_from_source(&mut bases)?;
-                        } else {
-                            bases.skip(1)?;
-                        }
-                    }
-                    ChunkedExponent::Chunks(chunks) => {
-                        let exp = chunks[chunk];
-
-                        if exp != 0 {
-                            (&mut buckets[(exp - 1) as usize])
-                                .add_assign_from_source(&mut bases)?;
-                        } else {
-                            bases.skip(1)?;
-                        }
-                    }
+    // Read the bases once, in order. An exponent of one adds its base to the
+    // result as it is. Any other nonzero exponent is a term: its base goes
+    // into one bucket of every window in which its digit is not zero.
+    let mut source = bases.build();
+    let mut ones = G::identity();
+    let mut term_bases = vec![];
+    let mut term_exponents = vec![];
+    for (exponent, in_query) in exponents.iter().zip(density_map.as_ref().iter()) {
+        if in_query {
+            match exponent {
+                Exponent::Zero => source.skip(1)?,
+                Exponent::One => ones.add_assign_from_source(&mut source)?,
+                Exponent::Repr(repr) => {
+                    term_bases.push(*source.next()?);
+                    term_exponents.push(*repr);
                 }
+            }
+        }
+    }
+    if term_bases.is_empty() {
+        return Ok(ones);
+    }
+
+    // The windows cover the longest exponent, whatever the field's size.
+    let num_bits = term_exponents
+        .iter()
+        .map(|exponent| bit_length(exponent.as_ref()))
+        .max()
+        .unwrap_or(0);
+    let c = window_size(term_bases.len(), num_bits);
+
+    // The sum of the terms' digits in one window times their bases.
+    let window_sum = |window: u32| {
+        let mut buckets = vec![G::identity(); bucket_count(num_bits, c, window)];
+
+        // Sort the bases into buckets by the magnitude of their digits,
+        // subtracting those whose digit is negative.
+        let start = (c * window) as usize;
+        for (base, exponent) in term_bases.iter().zip(term_exponents.iter()) {
+            let digit = signed_digit(exponent.as_ref(), start, c as usize);
+            if digit > 0 {
+                buckets[(digit - 1) as usize].add_assign(base);
+            } else if digit < 0 {
+                buckets[(-digit - 1) as usize].sub_assign(base);
             }
         }
 
@@ -293,36 +355,25 @@ where
         // e.g. 3a + 2b + 1c = a +
         //                    (a) + b +
         //                    ((a) + b) + c
+        let mut acc = G::identity();
         let mut running_sum = G::identity();
-        for exp in buckets.into_iter().rev() {
-            running_sum.add_assign(&exp);
+        for bucket in buckets.into_iter().rev() {
+            running_sum.add_assign(&bucket);
             acc.add_assign(&running_sum);
         }
-
-        Ok(acc)
+        acc
     };
 
-    // Split the exponents into chunks.
-    let exponents = Arc::new(
-        exponents
-            .iter()
-            .map(|exp| exp.chunks(c as usize))
-            .collect::<Vec<_>>(),
-    );
-
-    let parts = (0..G::Scalar::NUM_BITS)
+    let parts = (0..window_count(num_bits, c))
         .into_par_iter()
-        .step_by(c as usize)
-        .enumerate()
-        .map(|(chunk, _)| this(bases.clone(), density_map.clone(), exponents.clone(), chunk))
-        .collect::<Vec<Result<_, _>>>();
+        .map(window_sum)
+        .collect::<Vec<_>>();
 
-    parts
-        .into_iter()
-        .rev()
-        .try_fold(G::identity(), |acc, part| {
-            part.map(|part| (0..c).fold(acc, |acc, _| acc.double()) + part)
-        })
+    let terms = parts.into_iter().rev().fold(G::identity(), |acc, part| {
+        (0..c).fold(acc, |acc, _| acc.double()) + part
+    });
+
+    Ok(terms + ones)
 }
 
 /// Perform multi-exponentiation. The caller is responsible for ensuring the
@@ -347,39 +398,7 @@ where
         assert!(query_size == exponents.len());
     }
 
-    let c = window_size(exponents_in_buckets(&exponents, density_map.as_ref()));
-
-    pool.compute(move || multiexp_inner(bases, density_map, exponents, c))
-}
-
-/// The number of exponents whose bases are added into buckets: those in the
-/// query that are neither zero nor one.
-fn exponents_in_buckets<Q, F>(exponents: &[Exponent<F>], density_map: &Q) -> usize
-where
-    for<'a> &'a Q: QueryDensity,
-    F: PrimeField,
-{
-    exponents
-        .iter()
-        .zip(density_map.iter())
-        .filter(|(exponent, in_query)| *in_query && matches!(exponent, Exponent::Repr(_)))
-        .count()
-}
-
-/// The window size, in bits, for a multiexp in which `in_buckets` exponents
-/// reach a bucket.
-///
-/// A window costs one addition for each of those exponents and two for each
-/// of its `2^c - 1` buckets, however few of them were added into. The other
-/// exponents cost a window nothing, so they do not count: a witness is mostly
-/// zeros and ones, and the window that would suit all of its exponents is
-/// too wide for the rest.
-fn window_size(in_buckets: usize) -> u32 {
-    if in_buckets < 32 {
-        3
-    } else {
-        (in_buckets as f64).ln().ceil() as u32
-    }
+    pool.compute(move || multiexp_inner(bases, density_map, exponents))
 }
 
 #[cfg(feature = "pairing")]
@@ -464,13 +483,8 @@ fn test_sparse_query_with_bls12() {
     let exponents: Arc<Vec<Exponent<Scalar>>> =
         Arc::new(scalars.iter().map(Exponent::from).collect());
 
-    let in_buckets = exponents_in_buckets(&exponents, &density);
-    assert_eq!(
-        in_buckets,
-        (0..SAMPLES).filter(|i| i % 16 == 0 && i % 3 != 0).count()
-    );
-    assert_eq!(exponents_in_buckets(&exponents, &FullDensity), SAMPLES / 16);
-    assert!(window_size(in_buckets) < window_size(SAMPLES));
+    let terms = (0..SAMPLES).filter(|i| i % 16 == 0 && i % 3 != 0).count();
+    assert!(window_size(terms, Scalar::NUM_BITS) < window_size(SAMPLES, Scalar::NUM_BITS));
 
     let pool = Worker::new();
     let fast: <Bls12 as Engine>::G1 =
@@ -481,21 +495,373 @@ fn test_sparse_query_with_bls12() {
     assert_eq!(expected, fast);
 }
 
+/// The value of signed digits: the sum of each times `2^(c * its position)`.
+#[cfg(all(test, feature = "pairing"))]
+fn value_of_digits(digits: &[i32], c: u32) -> bls12_381::Scalar {
+    use bls12_381::Scalar;
+    use ff::Field;
+
+    let weight = Scalar::from(1u64 << c);
+    digits.iter().rev().fold(Scalar::ZERO, |acc, &digit| {
+        let magnitude = Scalar::from(u64::from(digit.unsigned_abs()));
+        acc * weight + if digit < 0 { -magnitude } else { magnitude }
+    })
+}
+
+#[cfg(feature = "pairing")]
+#[test]
+fn test_signed_digits() {
+    use bls12_381::Scalar;
+    use ff::Field;
+
+    // Exponents that carry into and out of every window: the ends of the
+    // field, each single bit, the run of ones below each bit, and the
+    // negative of each power of two.
+    let mut rng = rand::rng();
+    let mut exponents = vec![Scalar::ZERO, Scalar::ONE, -Scalar::ONE, -Scalar::from(2)];
+    let mut power = Scalar::ONE;
+    for _ in 0..Scalar::NUM_BITS {
+        exponents.push(power);
+        exponents.push(power - Scalar::ONE);
+        exponents.push(-power);
+        power = power.double();
+    }
+    exponents.extend((0..64).map(|_| Scalar::random(&mut rng)));
+
+    for exponent in exponents {
+        let repr = exponent.to_repr();
+        let num_bits = bit_length(repr.as_ref());
+        assert!(num_bits <= Scalar::NUM_BITS);
+        for c in 1..=MAX_WINDOW_BITS {
+            let windows = window_count(num_bits, c);
+            let digits: Vec<i32> = (0..windows)
+                .map(|window| signed_digit(repr.as_ref(), (c * window) as usize, c as usize))
+                .collect();
+
+            // Every digit has a bucket, and the last one is not negative.
+            for (window, &digit) in digits.iter().enumerate() {
+                let buckets = bucket_count(num_bits, c, window as u32);
+                assert!(buckets <= 1 << (c - 1));
+                assert!(digit.unsigned_abs() as usize <= buckets, "c = {c}");
+            }
+            assert!(digits[digits.len() - 1] >= 0);
+            // No window past the last one has a digit.
+            assert_eq!(
+                signed_digit(repr.as_ref(), (c * windows) as usize, c as usize),
+                0
+            );
+
+            assert_eq!(value_of_digits(&digits, c), exponent, "c = {c}");
+        }
+    }
+}
+
+#[test]
+fn test_bits() {
+    let repr = [0x21, 0x43, 0x65, 0x87, 0xa9, 0xcb, 0xed, 0x0f, 0xf0, 0x80];
+    let value = u128::from_le_bytes({
+        let mut bytes = [0; 16];
+        bytes[..repr.len()].copy_from_slice(&repr);
+        bytes
+    });
+    assert_eq!(bit_length(&repr), 80);
+    assert_eq!(bit_length(&repr[..8]), 60);
+    assert_eq!(bit_length(&[0, 0, 0]), 0);
+    assert_eq!(bit_length(&[]), 0);
+    assert_eq!(bit_length(&[1, 0]), 1);
+    for start in 0..96 {
+        for len in 0..=57 {
+            let expected = (value >> start) & ((1 << len) - 1);
+            assert_eq!(u128::from(bits(&repr, start, len)), expected);
+        }
+    }
+}
+
 #[test]
 fn test_window_size() {
-    // The rule `multiexp` has always used, on either side of each point at
-    // which it widens the window.
-    assert_eq!(window_size(0), 3);
-    assert_eq!(window_size(31), 3);
-    assert_eq!(window_size(32), 4);
-    assert_eq!(window_size(54), 4);
-    assert_eq!(window_size(55), 5);
-    assert_eq!(window_size(8_103), 9);
-    assert_eq!(window_size(8_104), 10);
-    assert_eq!(window_size(22_026), 10);
-    assert_eq!(window_size(22_027), 11);
-    assert_eq!(window_size(59_874), 11);
-    assert_eq!(window_size(59_875), 12);
-    assert_eq!(window_size(162_754), 12);
-    assert_eq!(window_size(162_755), 13);
+    // No other window takes fewer additions, and no narrower one as few.
+    for num_bits in [0, 1, 2, 3, 64, 127, 128, 254, 255, 256, 381] {
+        for terms in
+            (0..200).chain((8..=26).flat_map(|log| [(1usize << log) - 1, 1 << log, 3 << (log - 1)]))
+        {
+            let chosen = window_size(terms, num_bits);
+            assert!((1..=MAX_WINDOW_BITS).contains(&chosen));
+            for c in 1..=MAX_WINDOW_BITS {
+                let (best, other) = (
+                    additions(terms, num_bits, chosen),
+                    additions(terms, num_bits, c),
+                );
+                assert!(best <= other);
+                assert!(best < other || chosen <= c);
+            }
+        }
+    }
+
+    // More terms never narrow the window.
+    let mut previous = 1;
+    for terms in (1..=4096).chain((13..=26).map(|log| 1 << log)) {
+        let chosen = window_size(terms, 255);
+        assert!(chosen >= previous, "{terms} terms");
+        previous = chosen;
+    }
+
+    // The multiexps of a Sapling spend proof: the quotient's coefficients,
+    // then the witness with the exponents that reach buckets in each query.
+    assert_eq!(window_size(131_071, 255), 13);
+    assert_eq!(window_size(28_609, 255), 12);
+    assert_eq!(window_size(15_880, 255), 11);
+    assert_eq!(window_size(9_265, 255), 10);
+    assert_eq!(window_size(7, 255), 3);
+
+    // A window of `c` bits has `2^(c-1)` buckets but for the last, which has
+    // one for each value of the bits left over and of the carry into them.
+    assert_eq!(window_count(255, 13), 20);
+    assert_eq!(bucket_count(255, 13, 18), 1 << 12);
+    assert_eq!(bucket_count(255, 13, 19), 1 << 8);
+    assert_eq!(window_count(255, 15), 18);
+    assert_eq!(bucket_count(255, 15, 17), 1);
+    assert_eq!(
+        additions(131_071, 255, 13),
+        20 * 131_071 + 2 * (19 * 4_096 + 256)
+    );
+}
+
+/// The sum of each base times its exponent, one multiplication at a time.
+#[cfg(all(test, feature = "pairing"))]
+fn naive_g1(
+    bases: &[bls12_381::G1Affine],
+    exponents: &[bls12_381::Scalar],
+) -> bls12_381::G1Projective {
+    bases.iter().zip(exponents).fold(
+        bls12_381::G1Projective::identity(),
+        |acc, (base, exponent)| acc + base * exponent,
+    )
+}
+
+#[cfg(all(test, feature = "pairing"))]
+fn multiexp_g1(
+    bases: &[bls12_381::G1Affine],
+    exponents: &[bls12_381::Scalar],
+) -> Result<bls12_381::G1Projective, SynthesisError> {
+    multiexp(
+        &Worker::new(),
+        (Arc::new(bases.to_vec()), 0),
+        FullDensity,
+        Arc::new(exponents.iter().map(Exponent::from).collect()),
+    )
+    .wait()
+}
+
+#[cfg(feature = "pairing")]
+#[test]
+fn test_bases_that_meet_in_a_bucket() {
+    use bls12_381::{G1Affine, G1Projective, Scalar};
+    use ff::Field;
+    use group::{Curve, Group};
+
+    // Bases that repeat, and bases that are each other's negatives, with
+    // exponents that are equal or each other's negatives: their digits send
+    // them to the same buckets, where they double or cancel.
+    let mut rng = rand::rng();
+    for size in [1, 2, 3, 5, 31, 32, 33, 200] {
+        let points: Vec<G1Affine> = (0..3)
+            .map(|_| G1Projective::random(&mut rng).to_affine())
+            .collect();
+        let scalars = [
+            Scalar::random(&mut rng),
+            Scalar::random(&mut rng),
+            Scalar::from(2),
+            -Scalar::ONE,
+            Scalar::from(u64::MAX),
+        ];
+        let mut bases = vec![];
+        let mut exponents = vec![];
+        for i in 0..size {
+            let point = points[i % points.len()];
+            let scalar = scalars[(i / 4) % scalars.len()];
+            bases.push(if i % 2 == 0 { point } else { -point });
+            exponents.push(if (i / 2) % 2 == 0 { scalar } else { -scalar });
+        }
+
+        assert_eq!(
+            multiexp_g1(&bases, &exponents).unwrap(),
+            naive_g1(&bases, &exponents),
+            "{size} bases"
+        );
+    }
+
+    // Every base cancels.
+    let point = G1Projective::random(&mut rng).to_affine();
+    let scalar = Scalar::random(&mut rng);
+    assert_eq!(
+        multiexp_g1(
+            &[point, -point, point, point],
+            &[scalar, scalar, -scalar, scalar]
+        )
+        .unwrap(),
+        G1Projective::identity()
+    );
+}
+
+#[cfg(feature = "pairing")]
+#[test]
+fn test_every_kind_of_exponent_and_size() {
+    use bls12_381::{G1Affine, G1Projective, Scalar};
+    use ff::Field;
+    use group::{Curve, Group};
+
+    let mut rng = rand::rng();
+    let kinds = [
+        Scalar::ZERO,
+        Scalar::ONE,
+        Scalar::from(2),
+        -Scalar::ONE,
+        Scalar::random(&mut rng),
+        Scalar::from(u64::MAX),
+    ];
+
+    // No exponents, only zeros, only ones, and a single term.
+    assert_eq!(multiexp_g1(&[], &[]).unwrap(), G1Projective::identity());
+    for size in [1, 2, 9] {
+        let bases: Vec<G1Affine> = (0..size)
+            .map(|_| G1Projective::random(&mut rng).to_affine())
+            .collect();
+        for scalar in kinds {
+            let exponents = vec![scalar; size];
+            assert_eq!(
+                multiexp_g1(&bases, &exponents).unwrap(),
+                naive_g1(&bases, &exponents)
+            );
+        }
+    }
+
+    // Sizes on either side of each change of window.
+    let bases: Vec<G1Affine> = (0..700)
+        .map(|_| G1Projective::random(&mut rng).to_affine())
+        .collect();
+    let mut previous = 0;
+    for size in 1..=bases.len() {
+        let window = window_size(size, Scalar::NUM_BITS);
+        if window == previous && size % 97 != 0 {
+            continue;
+        }
+        previous = window;
+        for size in [size - 1, size] {
+            let exponents: Vec<Scalar> = (0..size).map(|_| Scalar::random(&mut rng)).collect();
+            assert_eq!(
+                multiexp_g1(&bases[..size], &exponents).unwrap(),
+                naive_g1(&bases[..size], &exponents),
+                "{size} bases"
+            );
+        }
+    }
+
+    // Exponents much shorter than the field: the windows cover only them.
+    let short: Vec<Scalar> = (0..bases.len())
+        .map(|i| Scalar::from(rand::Rng::next_u64(&mut rng) >> (i % 64)))
+        .collect();
+    assert_eq!(
+        multiexp_g1(&bases, &short).unwrap(),
+        naive_g1(&bases, &short)
+    );
+}
+
+#[cfg(feature = "pairing")]
+#[test]
+fn test_exponents_that_are_not_canonical() {
+    use bls12_381::{G1Projective, Scalar};
+    use ff::Field;
+    use group::{Curve, Group};
+
+    // `Exponent::Repr` is meant to hold a canonical value that is neither
+    // zero nor one, but it can hold any bytes. They are read as an integer.
+    let mut rng = rand::rng();
+    let base = G1Projective::random(&mut rng).to_affine();
+    let two_to_the_128 = Scalar::from(2).pow_vartime(&[128, 0, 0, 0]);
+    let two_to_the_255 = Scalar::from(2).pow_vartime(&[255, 0, 0, 0]);
+    for (repr, value) in [
+        ([0; 32], Scalar::ZERO),
+        (Scalar::ONE.to_repr(), Scalar::ONE),
+        ([0xff; 32], two_to_the_255.double() - Scalar::ONE),
+        (
+            {
+                let mut repr = [0; 32];
+                repr[31] = 0x80;
+                repr
+            },
+            two_to_the_255,
+        ),
+        (
+            {
+                let mut repr = [0xff; 32];
+                repr[..16].fill(0);
+                repr
+            },
+            two_to_the_255.double() - two_to_the_128,
+        ),
+    ] {
+        for copies in [1, 40, 300] {
+            let sum: G1Projective = multiexp(
+                &Worker::new(),
+                (Arc::new(vec![base; copies]), 0),
+                FullDensity,
+                Arc::new((0..copies).map(|_| Exponent::Repr(repr)).collect()),
+            )
+            .wait()
+            .unwrap();
+            assert_eq!(sum, base * (value * Scalar::from(copies as u64)));
+        }
+    }
+}
+
+#[cfg(feature = "pairing")]
+#[test]
+fn test_errors() {
+    use bls12_381::{G1Affine, G1Projective, Scalar};
+    use ff::Field;
+    use group::{Curve, Group};
+
+    let mut rng = rand::rng();
+    let point = G1Projective::random(&mut rng).to_affine();
+    let other = Scalar::random(&mut rng);
+
+    // A base at infinity is an error where its exponent is not zero.
+    let bases = [point, G1Affine::identity(), point];
+    assert!(multiexp_g1(&bases, &[other, Scalar::ZERO, Scalar::ONE]).is_ok());
+    for exponent in [Scalar::ONE, Scalar::from(2), other] {
+        assert!(matches!(
+            multiexp_g1(&bases, &[other, exponent, Scalar::ONE]),
+            Err(SynthesisError::UnexpectedIdentity)
+        ));
+    }
+
+    // So is an exponent in the query with no base, whatever it is.
+    for exponent in [Scalar::ZERO, Scalar::ONE, other] {
+        assert!(matches!(
+            multiexp_g1(&[point, point], &[other, Scalar::ONE, exponent]),
+            Err(SynthesisError::IoError(_))
+        ));
+    }
+
+    // An exponent outside the query needs none.
+    let mut density = DensityTracker::new();
+    for i in 0..3 {
+        density.add_element();
+        if i != 1 {
+            density.inc(i);
+        }
+    }
+    let exponents: Vec<Exponent<Scalar>> = [other, other, Scalar::ONE]
+        .iter()
+        .map(Exponent::from)
+        .collect();
+    let sum: G1Projective = multiexp(
+        &Worker::new(),
+        (Arc::new(vec![point, point]), 0),
+        Arc::new(density),
+        Arc::new(exponents),
+    )
+    .wait()
+    .unwrap();
+    assert_eq!(sum, point * (other + Scalar::ONE));
 }

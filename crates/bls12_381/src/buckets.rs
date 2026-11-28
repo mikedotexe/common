@@ -9,6 +9,10 @@
 //! halving. The points of every bucket are added in pairs, with one inversion
 //! for all the pairs of all the buckets, and so on again for as long as there
 //! are pairs enough to be worth an inversion.
+//!
+//! The pairs of a level have nothing to do with one another but for that
+//! inversion, so a CPU with AVX-512 IFMA adds those of G1 eight at a time:
+//! see [`lanes`].
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -16,6 +20,12 @@ use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use crate::fp::Fp;
 use crate::fp2::Fp2;
+
+#[cfg(target_arch = "x86_64")]
+mod avx512ifma;
+// Only the kernel for x86-64 and the tests use all of it.
+#[cfg_attr(not(any(target_arch = "x86_64", test)), allow(dead_code))]
+mod lanes;
 
 /// A field that the coordinates of a curve's points lie in.
 pub(crate) trait Coordinate:
@@ -28,6 +38,9 @@ pub(crate) trait Coordinate:
     /// multiplications in the field of the coordinates.
     const MIN_PAIRS: usize;
 
+    /// What [`Coordinate::add_pairs`] keeps from one level to the next.
+    type Scratch: Default;
+
     /// The multiplicative identity.
     fn one() -> Self;
 
@@ -37,10 +50,25 @@ pub(crate) trait Coordinate:
     /// The inverse, or `None` for zero, in time that does not depend on the
     /// element.
     fn invert(&self) -> Option<Self>;
+
+    /// Adds the points of every bucket in pairs, one level of [`halve`], if
+    /// the field has a faster way to than one pair at a time and the points
+    /// allow it: bucket `b` is the `lens[b]` points from `points[starts[b]]`
+    /// on, before and after. Returns `false`, with nothing changed, if not.
+    fn add_pairs(
+        _points: &mut [(Self, Self)],
+        _starts: &[usize],
+        _lens: &mut [usize],
+        _scratch: &mut Self::Scratch,
+    ) -> bool {
+        false
+    }
 }
 
 impl Coordinate for Fp {
     const MIN_PAIRS: usize = 96;
+
+    type Scratch = lanes::FpScratch;
 
     fn one() -> Self {
         Fp::one()
@@ -53,11 +81,22 @@ impl Coordinate for Fp {
     fn invert(&self) -> Option<Self> {
         Fp::invert(self).into()
     }
+
+    fn add_pairs(
+        points: &mut [(Self, Self)],
+        starts: &[usize],
+        lens: &mut [usize],
+        scratch: &mut Self::Scratch,
+    ) -> bool {
+        lanes::add_pairs_of_fp(points, starts, lens, scratch)
+    }
 }
 
 impl Coordinate for Fp2 {
     /// A multiplication here is three in the base field.
     const MIN_PAIRS: usize = 32;
+
+    type Scratch = ();
 
     fn one() -> Self {
         Fp2::one()
@@ -162,6 +201,7 @@ fn add_in_affine<P: BucketPoint>(
     let mut kept = Vec::new();
     let mut denominators = Vec::new();
     let mut inverses = Vec::new();
+    let mut scratch = <P::Coordinate as Coordinate>::Scratch::default();
 
     for (bases, digits) in bases.chunks(chunk).zip(digits.chunks(chunk)) {
         // Count each bucket's points: those kept from the chunks before, and
@@ -212,6 +252,7 @@ fn add_in_affine<P: BucketPoint>(
             &mut lens,
             &mut denominators,
             &mut inverses,
+            &mut scratch,
             min_pairs,
         )?;
 
@@ -246,6 +287,7 @@ fn halve<F: Coordinate>(
     lens: &mut [usize],
     denominators: &mut Vec<F>,
     inverses: &mut Vec<F>,
+    scratch: &mut F::Scratch,
     min_pairs: usize,
 ) -> Option<()> {
     let one = F::one();
@@ -253,6 +295,11 @@ fn halve<F: Coordinate>(
         let pairs: usize = lens.iter().map(|len| len / 2).sum();
         if pairs == 0 || pairs < min_pairs {
             return Some(());
+        }
+
+        // The field's own way, if it has one and these points allow it.
+        if F::add_pairs(points, starts, lens, scratch) {
+            continue;
         }
 
         // The slope of the line through two points is a quotient. Its
@@ -325,6 +372,7 @@ fn halve<F: Coordinate>(
 
 #[cfg(test)]
 mod tests {
+    use super::lanes::testing::{self, Way};
     use super::*;
     use crate::{G1Affine, G1Projective, G2Projective};
     use group::{Curve, CurveAffine};
@@ -432,9 +480,13 @@ mod tests {
         }
     }
 
+    // The pairs of G1 have more than one way to be added, and the tests of
+    // G1 go every way: one pair at a time, in the lanes of a model of the
+    // AVX-512 IFMA kernel, and as this CPU would outside the tests.
+
     #[test]
     fn random_digits_g1() {
-        random_digits::<G1Projective>();
+        testing::in_every_way(random_digits::<G1Projective>);
     }
 
     #[test]
@@ -449,7 +501,7 @@ mod tests {
         let buckets = 40;
         let bases = multiples::<G1Projective>(2 * buckets + 2);
         let digits: Vec<i32> = (-(buckets as i32)..=buckets as i32).chain([0]).collect();
-        check::<G1Projective>(buckets, &bases, &digits);
+        testing::in_every_way(|| check::<G1Projective>(buckets, &bases, &digits));
     }
 
     fn one_bucket<G>()
@@ -469,7 +521,7 @@ mod tests {
 
     #[test]
     fn one_bucket_g1() {
-        one_bucket::<G1Projective>();
+        testing::in_every_way(one_bucket::<G1Projective>);
     }
 
     #[test]
@@ -500,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_base_that_meets_itself_g1() {
-        a_base_that_meets_itself::<G1Projective>();
+        testing::in_every_way(a_base_that_meets_itself::<G1Projective>);
     }
 
     #[test]
@@ -554,7 +606,7 @@ mod tests {
 
     #[test]
     fn bases_that_cancel_g1() {
-        bases_that_cancel::<G1Projective>();
+        testing::in_every_way(bases_that_cancel::<G1Projective>);
     }
 
     #[test]
@@ -580,7 +632,7 @@ mod tests {
 
     #[test]
     fn bases_at_infinity_g1() {
-        bases_at_infinity::<G1Projective>();
+        testing::in_every_way(bases_at_infinity::<G1Projective>);
     }
 
     #[test]
@@ -598,9 +650,11 @@ mod tests {
             let digits = digits(count, buckets, 5);
             let mut expected = vec![G1Projective::identity(); buckets];
             one_at_a_time(&mut expected, &bases, &digits);
-            let mut actual = vec![G1Projective::identity(); buckets];
-            add_to_buckets_vartime(&mut actual, &bases, &digits);
-            assert_eq!(actual, expected);
+            testing::in_every_way(|| {
+                let mut actual = vec![G1Projective::identity(); buckets];
+                add_to_buckets_vartime(&mut actual, &bases, &digits);
+                assert_eq!(actual, expected);
+            });
         }
     }
 
@@ -624,25 +678,28 @@ mod tests {
         digits[4] = 2;
         digits[5] = 2;
         let held = vec![G1Projective::generator(); 2];
-        for chunk in [usize::MAX, 2] {
-            let mut sums = held.clone();
-            assert!(add_in_affine(&mut sums, &bases, &digits, chunk, 1).is_none());
-            // Nothing was added, although chunks before that one went well.
-            assert_eq!(sums, held);
-        }
-
         let mut expected = held.clone();
         one_at_a_time(&mut expected, &bases, &digits);
-        let mut actual = held;
-        add_to_buckets_vartime(&mut actual, &bases, &digits);
-        // The sums are not points of the curve either, so compare them as
-        // they are held.
-        for (actual, expected) in actual.iter().zip(&expected) {
-            assert_eq!(
-                (actual.x, actual.y, actual.z),
-                (expected.x, expected.y, expected.z)
-            );
-        }
+        testing::in_every_way(|| {
+            for chunk in [usize::MAX, 2] {
+                let mut sums = held.clone();
+                assert!(add_in_affine(&mut sums, &bases, &digits, chunk, 1).is_none());
+                // Nothing was added, although chunks before that one went
+                // well.
+                assert_eq!(sums, held);
+            }
+
+            let mut actual = held.clone();
+            add_to_buckets_vartime(&mut actual, &bases, &digits);
+            // The sums are not points of the curve either, so compare them
+            // as they are held.
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(
+                    (actual.x, actual.y, actual.z),
+                    (expected.x, expected.y, expected.z)
+                );
+            }
+        });
     }
 
     /// Enough bases for each group to be summed in affine coordinates,
@@ -655,9 +712,11 @@ mod tests {
         let bases = multiples::<G1Projective>(digits.len());
         let mut expected = vec![G1Projective::identity(); 8];
         one_at_a_time(&mut expected, &bases, &digits);
-        let mut actual = vec![G1Projective::identity(); 8];
-        G1Projective::add_to_buckets_vartime(&mut actual, &bases, &digits);
-        assert_eq!(actual, expected);
+        testing::in_every_way(|| {
+            let mut actual = vec![G1Projective::identity(); 8];
+            G1Projective::add_to_buckets_vartime(&mut actual, &bases, &digits);
+            assert_eq!(actual, expected);
+        });
 
         let bases = multiples::<G2Projective>(digits.len());
         let mut expected = vec![G2Projective::identity(); 8];
@@ -665,6 +724,109 @@ mod tests {
         let mut actual = vec![G2Projective::identity(); 8];
         G2Projective::add_to_buckets_vartime(&mut actual, &bases, &digits);
         assert_eq!(actual, expected);
+    }
+
+    /// What the halving leaves of each bucket, with the pairs of every level
+    /// added in the given way.
+    fn halved(
+        way: Way,
+        points: &[(Fp, Fp)],
+        starts: &[usize],
+        lens: &[usize],
+        min_pairs: usize,
+    ) -> Vec<Vec<(Fp, Fp)>> {
+        testing::in_the_way(way, || {
+            let (mut points, mut lens) = (points.to_vec(), lens.to_vec());
+            let (mut denominators, mut inverses) = (Vec::new(), Vec::new());
+            let mut scratch = Default::default();
+            halve(
+                &mut points,
+                starts,
+                &mut lens,
+                &mut denominators,
+                &mut inverses,
+                &mut scratch,
+                min_pairs,
+            )
+            .expect("the points are on the curve");
+            starts
+                .iter()
+                .zip(&lens)
+                .map(|(&start, &len)| points[start..start + len].to_vec())
+                .collect()
+        })
+    }
+
+    /// The lanes leave of every bucket the very points that adding one pair
+    /// at a time leaves, coordinate for coordinate, and add every level of
+    /// points that are all different.
+    #[test]
+    fn the_lanes_leave_what_one_pair_at_a_time_leaves() {
+        // Sums of different multiples of the generator are different
+        // multiples of it, so no two points of a bucket share an `x`.
+        let multiples = multiples::<G1Projective>(700);
+        let points: Vec<(Fp, Fp)> = multiples
+            .iter()
+            .map(|point| point.coordinates().expect("no multiple is at infinity"))
+            .collect();
+        let shapes: [&[usize]; 3] = [
+            &[700],
+            &[1, 0, 2, 3, 250, 17, 64, 5, 100, 33, 8, 9, 200],
+            &[2; 350],
+        ];
+        for lens in shapes {
+            let mut starts = Vec::new();
+            let mut total = 0;
+            for &len in lens {
+                starts.push(total);
+                total += len;
+            }
+            assert!(total <= points.len());
+
+            for min_pairs in [1, 20, 300] {
+                testing::levels();
+                let by_lanes = halved(Way::Model, &points, &starts, lens, min_pairs);
+                let (added, declined) = testing::levels();
+                assert_eq!(declined, 0);
+                assert!(added > 0, "the lanes were not asked");
+                assert_eq!(
+                    by_lanes,
+                    halved(Way::OnePairAtATime, &points, &starts, lens, min_pairs)
+                );
+                // And so does this CPU, whichever way it goes.
+                assert_eq!(
+                    by_lanes,
+                    halved(Way::ThisCpu, &points, &starts, lens, min_pairs)
+                );
+                if min_pairs == 1 {
+                    assert!(by_lanes.iter().all(|bucket| bucket.len() <= 1));
+                }
+            }
+        }
+    }
+
+    /// A level with a doubling in it is added one pair at a time, the levels
+    /// after it are added in lanes again, and the buckets are right.
+    #[test]
+    fn the_lanes_hand_back_a_level_they_cannot_add() {
+        let others = multiples::<G1Projective>(64);
+        // Three in a row, so that two of them are a pair wherever the pairs
+        // begin.
+        let mut bases = vec![others[7]; 3];
+        bases.extend_from_slice(&others);
+        let digits = vec![1; bases.len()];
+        let mut expected = vec![G1Projective::identity(); 2];
+        one_at_a_time(&mut expected, &bases, &digits);
+
+        testing::in_the_way(Way::Model, || {
+            testing::levels();
+            let mut actual = vec![G1Projective::identity(); 2];
+            assert!(add_in_affine(&mut actual, &bases, &digits, usize::MAX, 1).is_some());
+            let (added, declined) = testing::levels();
+            assert!(declined > 0, "the doubling was added in lanes");
+            assert!(added > 0, "no level was added in lanes");
+            assert_eq!(actual, expected);
+        });
     }
 
     #[test]

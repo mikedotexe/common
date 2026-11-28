@@ -67,7 +67,7 @@ impl ConditionallySelectable for Fp {
 }
 
 /// p = 4002409555221667393417789825735904156556882819939007885332058136124031650490837864442687629129015664037894272559787
-const MODULUS: [u64; 6] = [
+pub(crate) const MODULUS: [u64; 6] = [
     0xb9fe_ffff_ffff_aaab,
     0x1eab_fffe_b153_ffff,
     0x6730_d2a0_f6b0_f624,
@@ -77,7 +77,7 @@ const MODULUS: [u64; 6] = [
 ];
 
 /// INV = -(p^{-1} mod 2^64) mod 2^64
-const INV: u64 = 0x89f3_fffc_fffc_fffd;
+pub(crate) const INV: u64 = 0x89f3_fffc_fffc_fffd;
 
 /// R = 2^384 mod p
 const R: Fp = Fp([
@@ -90,7 +90,7 @@ const R: Fp = Fp([
 ]);
 
 /// R2 = 2^(384*2) mod p
-const R2: Fp = Fp([
+pub(crate) const R2: Fp = Fp([
     0xf4df_1f34_1c34_1746,
     0x0a76_e6a6_09d1_04f1,
     0x8de5_476c_4c95_b6d5,

@@ -16,15 +16,20 @@
 //!   `bellman::multiexp::multiexp` against the prototype
 //!   `G1Projective::multiexp_avx512ifma`, at several window sizes.
 //!
+//! - With `--all-threads`, only the multi-scalar multiplication, with every
+//!   thread at work: bellman on its thread pool, which shares out the windows,
+//!   against the prototype on as many threads, each summing an equal share of
+//!   the bases.
+//!
 //! Arms take turns, repetition by repetition, so that a machine whose speed
 //! drifts treats them alike. Each is reported by its fastest and its median
 //! repetition.
 //!
-//! usage: g1_lanes [--json FILE] [--markdown FILE] [--quick]
+//! usage: g1_lanes [--json FILE] [--markdown FILE] [--quick] [--all-threads]
 //!
-//! Run it with `RAYON_NUM_THREADS=1`, which is what keeps bellman's arm on
-//! one thread. On a CPU without AVX-512 IFMA, and on other architectures, it
-//! measures the scalar arms alone.
+//! Without `--all-threads`, run it with `RAYON_NUM_THREADS=1`, which is what
+//! keeps bellman's arm on one thread. On a CPU without AVX-512 IFMA, and on
+//! other architectures, it measures the scalar arms alone.
 
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -506,6 +511,144 @@ fn multiexps(ifma: bool, log_sizes: &[u32], rounds: usize) -> (String, String) {
     (markdown, format!("[{}]", json.join(", ")))
 }
 
+/// The multi-scalar multiplications with every thread at work. Returns their
+/// Markdown and their JSON.
+fn multiexps_on_every_thread(
+    ifma: bool,
+    log_sizes: &[u32],
+    rounds: usize,
+    threads: usize,
+) -> (String, String) {
+    let largest = 1usize << log_sizes.iter().max().unwrap();
+    let bases = affine_points(largest);
+    let mut rng = XorShiftRng::from_seed([0x9d; 16]);
+    let scalars: Vec<Scalar> = (0..largest).map(|_| Scalar::random(&mut rng)).collect();
+    let pool = Worker::new();
+
+    let mut markdown = String::new();
+    let _ = writeln!(
+        markdown,
+        "### Multi-scalar multiplication on {threads} threads\n\n\
+         Random scalars, fastest (median) of {rounds} repetitions taken in turn. bellman shares its windows out \
+         over its thread pool; the IFMA prototype runs on {threads} threads, each summing an equal share of the \
+         bases, at the fastest of the window sizes tried.\n"
+    );
+    let _ = writeln!(
+        markdown,
+        "| points | bellman | window bits | IFMA | window bits | bellman / IFMA |"
+    );
+    let _ = writeln!(markdown, "|---:|---:|---:|---:|---:|---:|");
+    let mut json = Vec::new();
+    for &log_size in log_sizes {
+        let n = 1usize << log_size;
+        let shared = Arc::new(bases[..n].to_vec());
+        let exponents: Arc<Vec<Exponent<Scalar>>> =
+            Arc::new(scalars[..n].iter().map(Exponent::from).collect());
+        let chosen = bellman_window_bits(n);
+        let share = n.div_ceil(threads);
+        let for_a_share = bellman_window_bits(share);
+        let mut bellman = Vec::new();
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut lanes: Vec<(usize, Vec<f64>)> = if ifma {
+            (for_a_share.saturating_sub(4).max(4)..=(for_a_share + 1).min(14))
+                .map(|bits| (bits, Vec::new()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for _ in 0..rounds {
+            let begin = Instant::now();
+            let expected: G1Projective =
+                multiexp(&pool, (shared.clone(), 0), FullDensity, exponents.clone())
+                    .wait()
+                    .unwrap();
+            bellman.push(begin.elapsed().as_secs_f64());
+            let expected = G1Affine::from(expected);
+
+            #[cfg(target_arch = "x86_64")]
+            for (bits, times) in lanes.iter_mut() {
+                let bits = *bits;
+                let begin = Instant::now();
+                let actual = std::thread::scope(|scope| {
+                    let parts: Vec<_> = shared
+                        .chunks(share)
+                        .zip(scalars[..n].chunks(share))
+                        .map(|(bases, scalars)| {
+                            scope.spawn(move || {
+                                // SAFETY: `lanes` is empty unless the CPU was
+                                // found to have AVX-512F and AVX-512 IFMA.
+                                unsafe {
+                                    G1Projective::multiexp_avx512ifma(
+                                        bases,
+                                        scalars,
+                                        bits,
+                                        &mut |_| {},
+                                    )
+                                }
+                            })
+                        })
+                        .collect();
+                    parts
+                        .into_iter()
+                        .map(|part| part.join().unwrap())
+                        .fold(G1Projective::identity(), |sum, part| sum + part)
+                });
+                times.push(begin.elapsed().as_secs_f64());
+                assert!(
+                    G1Affine::from(actual) == expected,
+                    "the IFMA multiexp on {threads} threads disagrees with bellman at 2^{log_size} points, {bits} bits"
+                );
+            }
+            let _ = expected;
+        }
+
+        let reference = Sample::of(&bellman).scaled(1e3);
+        let cell = |sample: &Sample| format!("{:.1} ms ({:.1})", sample.fastest, sample.median);
+        let samples: Vec<(usize, Sample)> = lanes
+            .iter()
+            .map(|(bits, times)| (*bits, Sample::of(times).scaled(1e3)))
+            .collect();
+        match samples
+            .iter()
+            .min_by(|a, b| a.1.fastest.total_cmp(&b.1.fastest))
+        {
+            Some((bits, best)) => {
+                let _ = writeln!(
+                    markdown,
+                    "| 2^{log_size} | {} | {chosen} | {} | {bits} | {:.2}x |",
+                    cell(&reference),
+                    cell(best),
+                    reference.fastest / best.fastest
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    markdown,
+                    "| 2^{log_size} | {} | {chosen} | | | |",
+                    cell(&reference)
+                );
+            }
+        }
+        json.push(format!(
+            "{{\"log_size\": {log_size}, \"bellman\": {{\"window_bits\": {chosen}, \"milliseconds\": {}}}, \"ifma\": [{}]}}",
+            reference.json(),
+            samples
+                .iter()
+                .map(|(bits, sample)| format!("{{\"window_bits\": {bits}, \"milliseconds\": {}}}", sample.json()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    (
+        markdown,
+        format!(
+            "{{\"threads\": {threads}, \"sizes\": [{}]}}",
+            json.join(", ")
+        ),
+    )
+}
+
 fn cpu_model() -> String {
     std::fs::read_to_string("/proc/cpuinfo")
         .ok()
@@ -522,19 +665,27 @@ fn main() {
     let mut json_path = None;
     let mut markdown_path = None;
     let mut quick = false;
+    let mut all_threads = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json_path = args.next(),
             "--markdown" => markdown_path = args.next(),
             "--quick" => quick = true,
+            "--all-threads" => all_threads = true,
             // Cargo passes `--bench`.
             _ => {}
         }
     }
 
-    let threads = std::env::var("RAYON_NUM_THREADS").unwrap_or_default();
-    if threads != "1" {
+    let pool_size = std::env::var("RAYON_NUM_THREADS").ok();
+    if all_threads && pool_size.is_some() {
+        eprintln!(
+            "unset RAYON_NUM_THREADS: with --all-threads bellman's multiexp is to use every thread"
+        );
+        std::process::exit(2);
+    }
+    if !all_threads && pool_size.as_deref() != Some("1") {
         eprintln!("set RAYON_NUM_THREADS=1: bellman's multiexp would otherwise use every core");
         std::process::exit(2);
     }
@@ -554,6 +705,28 @@ fn main() {
     } else {
         (2000, 25, &[12, 14, 16, 17], 5)
     };
+
+    if all_threads {
+        let threads = std::thread::available_parallelism().map_or(1, |threads| threads.get());
+        let log_sizes: &[u32] = if quick { &[8, 10] } else { &[14, 16, 17] };
+        let (multiexp_markdown, multiexp_json) =
+            multiexps_on_every_thread(ifma, log_sizes, multiexp_rounds, threads);
+        let markdown = format!(
+            "## Eight-lane G1 additions on every thread: {cpu} (AVX-512 IFMA: {ifma})\n\n{multiexp_markdown}"
+        );
+        let json = format!(
+            "{{\"cpu\": \"{}\", \"ifma\": {ifma}, \"multiexp_all_threads\": {multiexp_json}}}\n",
+            cpu.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        print!("{markdown}");
+        if let Some(path) = markdown_path {
+            std::fs::write(path, &markdown).unwrap();
+        }
+        if let Some(path) = json_path {
+            std::fs::write(path, &json).unwrap();
+        }
+        return;
+    }
 
     // The additions come first: their scalar arm must run before any AVX-512.
     let (additions_markdown, additions_json) = additions(ifma, steps, rounds);

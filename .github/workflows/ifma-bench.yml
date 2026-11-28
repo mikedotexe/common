@@ -100,6 +100,19 @@ jobs:
             cat results/default/g1-lanes.md
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Whether the gain survives every thread working at once, where clock
+      # speed and memory are shared.
+      - name: Measure the multiexps on every thread
+        if: steps.cpu.outputs.ifma == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          nproc | tee results/nproc.txt
+          cargo bench --locked -p zakura-bellman --bench g1_lanes -- --all-threads \
+            --json "${PWD}/results/default/g1-lanes-threads.json" \
+            --markdown "${PWD}/results/default/g1-lanes-threads.md" 2>&1 | tee results/default/bench-threads.log
+          cat results/default/g1-lanes-threads.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Measure the eight-lane additions with target-cpu=native
         if: steps.cpu.outputs.ifma == 'true'
         shell: bash

@@ -6,8 +6,8 @@ name: The lanes' operations by themselves (fork only)
 # does to its pairs besides the arithmetic. This is tooling for the fork the
 # changes are developed in, not part of any change.
 #
-# The commit below this one is the tooling of the bucket-sum measurements,
-# whose second parent is the candidate. This commit adds the subjects that
+# These commits are on top of the tooling of the bucket-sum measurements,
+# whose second parent is the candidate. They add the subjects that
 # `crates/bls12_381/benches/kernel.rs` times, which `.github/scripts/kernel_knobs.py`
 # writes into the library. The multiplication it times is the candidate's own:
 # the subject calls the function that a level calls.
@@ -36,8 +36,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
-  # The second parent of the commit below this one.
-  CANDIDATE: HEAD~1^2
+  # The second parent of the bucket-sum tooling, which the commits of this
+  # tooling are on top of.
+  CANDIDATE: a719ad484b0b6c00c5d35dccc8615334efb42aab
 
 jobs:
   kernel:
@@ -59,7 +60,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 3
+          # This tooling's commits, the bucket-sum tooling and the candidate.
+          fetch-depth: 8
 
       - name: Describe the machine and the revisions
         shell: bash
@@ -118,7 +120,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 3
+          # This tooling's commits, the bucket-sum tooling and the candidate.
+          fetch-depth: 8
 
       - name: Compile the candidate's library to assembly
         shell: bash

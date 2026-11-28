@@ -867,6 +867,107 @@ impl G1Projective {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+use crate::x86_64_ifma::{LANES, Vector};
+
+/// Loads one coordinate of up to eight items, one per lane. A lane past the
+/// end of `items` holds `filler`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512ifma")]
+#[inline]
+fn load_lanes<'a, T>(
+    items: &'a [T],
+    coordinate: impl Fn(&'a T) -> &'a Fp,
+    filler: &'a Fp,
+) -> Vector {
+    let mut values = [&filler.0; LANES];
+    for (value, item) in values.iter_mut().zip(items) {
+        *value = &coordinate(item).0;
+    }
+    Vector::load(values)
+}
+
+#[cfg(target_arch = "x86_64")]
+impl G1Projective {
+    /// [`Self::batch_normalize`] with the field arithmetic done eight points
+    /// at a time in AVX-512 IFMA.
+    ///
+    /// The output is identical to that of [`Self::batch_normalize`], and like
+    /// it this runs in time that depends only on the number of points. It
+    /// panics if `p.len() != q.len()`.
+    ///
+    /// Nothing calls this yet. It is public, and hidden, so that this crate's
+    /// benchmarks can measure it against [`Self::batch_normalize`]; it is not
+    /// a stable interface. The CPU must support AVX-512F and AVX-512 IFMA,
+    /// which a caller that does not enable them itself asserts with `unsafe`.
+    #[doc(hidden)]
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    pub fn batch_normalize_avx512ifma(p: &[Self], q: &mut [G1Affine]) {
+        assert_eq!(p.len(), q.len());
+        if p.is_empty() {
+            return;
+        }
+
+        // Point `8 * i + lane` is lane `lane` of chunk `i`, and each lane
+        // runs the same product chain as `batch_normalize` over its own
+        // points. An identity contributes z = 1, as does a lane past the end
+        // of a short last chunk.
+        //
+        // An `Fp` holding `x` stores the integer `x * R` with `R = 2^384`,
+        // and `Vector::mul(a, b)` is `a * b / R'` with `R' = 2^416`. Nothing
+        // below converts between the two. With `Z_i` the product of a lane's
+        // z-coordinates in chunks 0 to `i`:
+        //
+        // - the forward products are `acc_i = Z_i * R * (R / R')^i`;
+        // - the inversion gives `R'^2 / acc_(m - 1)`, and multiplying that by
+        //   `R` gives `back_(m - 1)`, where `back_i = R' * (R' / R)^i / Z_i`;
+        // - `mul(back_i, acc_(i - 1)) = R' / z_i`, and multiplying that by a
+        //   stored `x * R` gives `(x / z_i) * R`, which is what `Fp` stores;
+        // - `mul(back_i, z_i * R) = back_(i - 1)`.
+        let one = Fp::one();
+        let ones = load_lanes(&[one; LANES], |one| one, &one);
+
+        // As in `batch_normalize`, the `x` field of the output holds the
+        // product of the z-coordinates seen earlier in its lane. That product
+        // is below `2^384` but not always below `p`, so the field holds an
+        // integer here rather than a field element.
+        let mut acc = ones;
+        for (i, (p, q)) in p.chunks(LANES).zip(q.chunks_mut(LANES)).enumerate() {
+            let z = load_lanes(p, |p| &p.z, &one).zero_to(&ones);
+            for (q, prefix) in q.iter_mut().zip(acc.store()) {
+                q.x = Fp(prefix);
+            }
+            acc = if i == 0 { z } else { acc.mul(&z) };
+        }
+
+        // No lane is zero: each is a product of nonzero z-coordinates.
+        let mut acc = acc.invert().mul(&ones);
+
+        for (i, (p, q)) in p.chunks(LANES).zip(q.chunks_mut(LANES)).enumerate().rev() {
+            let zinv = if i == 0 {
+                acc
+            } else {
+                let prefix = load_lanes(q, |q| &q.x, &one);
+                let z = load_lanes(p, |p| &p.z, &one).zero_to(&ones);
+                let zinv = acc.mul(&prefix);
+                acc = acc.mul(&z);
+                zinv
+            };
+
+            let x = load_lanes(p, |p| &p.x, &one).mul(&zinv).reduce().store();
+            let y = load_lanes(p, |p| &p.y, &one).mul(&zinv).reduce().store();
+            for (((p, q), x), y) in p.iter().zip(q.iter_mut()).zip(x).zip(y) {
+                let affine = G1Affine {
+                    x: Fp(x),
+                    y: Fp(y),
+                    infinity: Choice::from(0u8),
+                };
+                *q = G1Affine::conditional_select(&affine, &G1Affine::identity(), p.is_identity());
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct G1Compressed([u8; 48]);
 
@@ -1735,6 +1836,83 @@ fn test_batch_normalize() {
                 G1Projective::batch_normalize(&v[..], &mut t[..]);
 
                 assert_eq!(&t[..], &expected[..]);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[allow(unsafe_code)]
+fn test_batch_normalize_avx512ifma() {
+    use rand_core::SeedableRng;
+
+    if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512ifma")) {
+        std::eprintln!("skipped: this CPU lacks AVX-512 IFMA");
+        return;
+    }
+
+    // Every field of the output, not only equality as points.
+    fn fields(point: &G1Affine) -> ([u64; 6], [u64; 6], u8) {
+        (point.x.0, point.y.0, point.infinity.unwrap_u8())
+    }
+
+    let mut rng = rand_xorshift::XorShiftRng::from_seed([0x1f; 16]);
+    // Distinct points, each rescaled to an unrelated z-coordinate.
+    let mut next = G1Projective::generator();
+    let mut point = |rng: &mut rand_xorshift::XorShiftRng| {
+        next = next.double() + G1Projective::generator();
+        let scale = Fp::try_from_rng(rng).unwrap();
+        assert!(!bool::from(scale.is_zero()));
+        G1Projective {
+            x: next.x * scale,
+            y: next.y * scale,
+            z: next.z * scale,
+        }
+    };
+
+    // Every length around one and two chunks, then longer ones on and off a
+    // chunk boundary.
+    let lengths = (0..=17).chain([31, 32, 33, 63, 64, 65, 100, 257]);
+    for length in lengths {
+        // Which points are the identity: none, all, the first, the last,
+        // every other one, and two random selections.
+        for pattern in 0..7 {
+            let mut points = std::vec::Vec::with_capacity(length);
+            for index in 0..length {
+                let identity = match pattern {
+                    0 => false,
+                    1 => true,
+                    2 => index == 0,
+                    3 => index + 1 == length,
+                    4 => index % 2 == 1,
+                    5 => rand_core::Rng::next_u32(&mut rng) % 4 == 0,
+                    _ => rand_core::Rng::next_u32(&mut rng) % 4 != 0,
+                };
+                let mut candidate = point(&mut rng);
+                if identity {
+                    // An identity may carry any x and y.
+                    candidate.z = Fp::zero();
+                    if index % 3 == 0 {
+                        candidate = G1Projective::identity();
+                    }
+                }
+                points.push(candidate);
+            }
+
+            // Start both outputs from the same values that are not results.
+            let mut expected = std::vec![G1Affine::generator(); length];
+            let mut actual = expected.clone();
+            G1Projective::batch_normalize(&points, &mut expected);
+            // SAFETY: the CPU has AVX-512F and AVX-512 IFMA, checked above.
+            unsafe { G1Projective::batch_normalize_avx512ifma(&points, &mut actual) };
+
+            for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    fields(actual),
+                    fields(expected),
+                    "length {length}, pattern {pattern}, point {index}"
+                );
             }
         }
     }

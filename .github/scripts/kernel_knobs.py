@@ -102,9 +102,8 @@ pub mod kernel_bench {
             let lanes = super::avx512ifma::kernel_bench::mul_chain(rounds)?;
             // The element `2^-32`: the field holds `x` as `x * 2^384`.
             let shrink = Fp::from_raw_unchecked([0, 0, 0, 0, 0, 1 << 32]);
-            let y = element(101);
             Some((0..8).all(|lane| {
-                let mut x = element(1 + lane as u64);
+                let (mut x, y) = (element(1 + lane as u64), element(101 + lane as u64));
                 for _ in 0..rounds {
                     x = x * y * shrink;
                 }

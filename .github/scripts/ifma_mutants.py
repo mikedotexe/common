@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Deliberate defects in the AVX-512 IFMA batch normalization.
+
+usage: ifma_mutants.py list
+       ifma_mutants.py apply NAME
+
+Each mutant changes one line of the kernel or of the function built on it into
+something that still compiles and is wrong. The fork's benchmark workflow
+applies them one at a time and requires the IFMA tests to fail on each, which
+shows that the tests would notice such a defect.
+"""
+
+import pathlib
+import sys
+
+KERNEL = "crates/bls12_381/src/x86_64_ifma.rs"
+G1 = "crates/bls12_381/src/g1.rs"
+
+# name: (file, the text to replace, its replacement). The text must occur once.
+MUTANTS = {
+    # The Montgomery constant.
+    "neg-inv": (
+        KERNEL,
+        "const NEG_INV: u64 = INV & MASK;",
+        "const NEG_INV: u64 = (INV ^ 4) & MASK;",
+    ),
+    # The wrong half of a partial product.
+    "product-high-half": (
+        KERNEL,
+        "t[$i + j + 1] = _mm512_madd52hi_epu64(t[$i + j + 1], a[$i], b[j]);",
+        "t[$i + j + 1] = _mm512_madd52lo_epu64(t[$i + j + 1], a[$i], b[j]);",
+    ),
+    # The carry out of a cleared column.
+    "reduction-carry": (
+        KERNEL,
+        "t[$i + 1] = _mm512_add_epi64(t[$i + 1], _mm512_srli_epi64::<52>(t[$i]));",
+        "let _ = _mm512_srli_epi64::<52>(t[$i]);",
+    ),
+    # The carries of the final normalization.
+    "final-carry": (
+        KERNEL,
+        "            carry = _mm512_srli_epi64::<52>(column);",
+        "            carry = _mm512_srli_epi64::<63>(column);",
+    ),
+    # Which lanes the canonical reduction subtracts from.
+    "reduce-mask": (
+        KERNEL,
+        "let at_least_p = _mm512_cmpeq_epi64_mask(borrow, zero);",
+        "let at_least_p = _mm512_cmpneq_epi64_mask(borrow, zero);",
+    ),
+    # The borrow between limbs of the canonical reduction.
+    "reduce-borrow": (
+        KERNEL,
+        "            borrow = _mm512_srli_epi64::<63>(limb);",
+        "            borrow = _mm512_srli_epi64::<63>(_mm512_and_si512(limb, mask));",
+    ),
+    # One shift of the 6x64 to 8x52 conversion, and one of its inverse.
+    "load-shift": (
+        KERNEL,
+        "_mm512_slli_epi64::<12>(s[1])",
+        "_mm512_slli_epi64::<13>(s[1])",
+    ),
+    "store-shift": (
+        KERNEL,
+        "_mm512_srli_epi64::<12>(l[1])",
+        "_mm512_srli_epi64::<13>(l[1])",
+    ),
+    # The last bit of the inversion exponent.
+    "invert-exponent": (
+        KERNEL,
+        "        while bit > 0 {",
+        "        while bit > 1 {",
+    ),
+    # A lane is zero only if all eight limbs are.
+    "zero-test-skips-a-limb": (
+        KERNEL,
+        "for limb in &self.0[1..] {",
+        "for limb in &self.0[2..] {",
+    ),
+    "zero-test-inverted": (
+        KERNEL,
+        "let is_zero = _mm512_cmpeq_epi64_mask(any, _mm512_setzero_si512());",
+        "let is_zero = _mm512_cmpneq_epi64_mask(any, _mm512_setzero_si512());",
+    ),
+    # An identity must not enter the product chain, in either direction.
+    "forward-identity": (
+        G1,
+        "            let z = load_lanes(p, |p| &p.z, &one).zero_to(&ones);\n            for",
+        "            let z = load_lanes(p, |p| &p.z, &one);\n            for",
+    ),
+    "backward-identity": (
+        G1,
+        "                let z = load_lanes(p, |p| &p.z, &one).zero_to(&ones);\n                let zinv",
+        "                let z = load_lanes(p, |p| &p.z, &one);\n                let zinv",
+    ),
+    # An identity must come out as the affine identity.
+    "identity-output": (
+        G1,
+        "*q = G1Affine::conditional_select(&affine, &G1Affine::identity(), p.is_identity());",
+        "*q = G1Affine::conditional_select(&affine, &G1Affine::identity(), Choice::from(0u8) & p.is_identity());",
+    ),
+    # The factors of 2^32 between the two Montgomery radices.
+    "first-chunk": (
+        G1,
+        "acc = if i == 0 { z } else { acc.mul(&z) };",
+        "acc = acc.mul(&z);",
+    ),
+    "inversion-bridge": (
+        G1,
+        "let mut acc = acc.invert().mul(&ones);",
+        "let mut acc = acc.invert();",
+    ),
+    # The running inverse must drop each chunk's own z-coordinates.
+    "backward-step": (
+        G1,
+        "                acc = acc.mul(&z);\n                zinv",
+        "                acc = acc.mul(&prefix);\n                let _ = z;\n                zinv",
+    ),
+}
+
+
+def main() -> int:
+    if sys.argv[1:] == ["list"]:
+        print("\n".join(MUTANTS))
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == "apply" and sys.argv[2] in MUTANTS:
+        file, old, new = MUTANTS[sys.argv[2]]
+        path = pathlib.Path(file)
+        source = path.read_text()
+        if source.count(old) != 1:
+            print(f"{sys.argv[2]}: expected one occurrence in {file}, found {source.count(old)}", file=sys.stderr)
+            return 1
+        path.write_text(source.replace(old, new))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

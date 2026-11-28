@@ -8,7 +8,8 @@ name: IFMA benchmark (fork only)
 # Hosted runners are a mix of CPU models and only some have AVX-512 IFMA, so
 # the `hardware` job runs several times and each copy measures only if its
 # machine has the extension. The `emulated` job runs the IFMA tests under
-# Intel SDE, so their result does not depend on which machines were drawn.
+# Intel SDE, so their result does not depend on which machines were drawn, and
+# then requires them to fail on each of a set of deliberate defects.
 
 on:
   push:
@@ -123,7 +124,7 @@ jobs:
           if-no-files-found: error
 
   emulated:
-    name: IFMA tests under Intel SDE
+    name: IFMA tests and deliberate defects under Intel SDE
     if: github.repository != 'zakura-core/common'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -177,6 +178,48 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' tests.log
           echo "### IFMA tests under Intel SDE (\`-icx\`)" >> "$GITHUB_STEP_SUMMARY"
           grep -E '^test |^test result' tests.log | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
+
+      # The tests passing says little unless they would fail on a defect.
+      - name: Check that deliberate defects fail the tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo
+            echo "### Deliberate defects"
+            echo
+            echo "| defect | outcome | failing tests |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          undetected=0
+          for mutant in $(python3 .github/scripts/ifma_mutants.py list); do
+            git checkout --quiet -- crates/bls12_381/src
+            python3 .github/scripts/ifma_mutants.py apply "${mutant}"
+            if ! cargo test --locked -p zakura-bls12-381 --lib --no-run --message-format=json > build.json 2> build.log; then
+              cat build.log
+              echo "::error::defect ${mutant} does not build"
+              exit 1
+            fi
+            binary="$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "bls12_381") | .executable' build.json)"
+            status=0
+            timeout 600 "${RUNNER_TEMP}/sde/sde64" -icx -- "${binary}" ifma --test-threads 1 > mutant.log 2>&1 || status=$?
+            failing="$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' mutant.log | tr '\n' ' ')"
+            if [[ "${status}" -eq 0 ]]; then
+              outcome="NOT DETECTED"
+              undetected=$((undetected + 1))
+              echo "::error::defect ${mutant} passes the IFMA tests"
+            elif [[ -z "${failing}" ]]; then
+              cat mutant.log
+              echo "::error::defect ${mutant} stopped the tests with status ${status} without failing one"
+              exit 1
+            else
+              outcome="detected"
+            fi
+            echo "${mutant}: ${outcome}: ${failing}"
+            echo "| ${mutant} | ${outcome} | ${failing} |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          git checkout --quiet -- crates/bls12_381/src
+          test "${undetected}" -eq 0
 
   crate:
     name: Crate tests on the runner's own CPU

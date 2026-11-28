@@ -62,6 +62,12 @@ name = "groups"
 harness = false
 required-features = ["groups"]
 
+# Fork only: times the bucket sums of a multi-scalar multiplication.
+[[bench]]
+name = "buckets"
+harness = false
+required-features = ["groups", "alloc"]
+
 [[bench]]
 name = "hash_to_curve"
 harness = false

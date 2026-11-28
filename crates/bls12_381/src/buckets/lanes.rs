@@ -64,6 +64,13 @@ pub(crate) type Words = [[u64; LANES]; 6];
 /// time, so that what is laid out stays in the nearest cache.
 const BLOCK: usize = 16;
 
+/// Fork only: when not zero, used in place of `BLOCK`.
+pub static BLOCK_OVERRIDE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Fork only: whether to add every pair by itself, whatever the CPU has.
+pub static LANES_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Converts a little-endian 384-bit integer to radix `2^52`.
 const fn to_radix52(x: &[u64; 6]) -> Limbs {
     let mut out = [0u64; LIMBS];
@@ -291,14 +298,20 @@ pub(crate) fn add_pairs<V: Lanes>(
         return false;
     };
     let batches = pairs.len().div_ceil(LANES);
-    block.resize(BLOCK, Batch([[[0; LANES]; 6]; 4]));
+    let block_size = match BLOCK_OVERRIDE.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => BLOCK,
+        forced => forced,
+    };
+    if block.len() < block_size.min(batches) {
+        block.resize(block_size.min(batches), Batch([[[0; LANES]; 6]; 4]));
+    }
 
     // From the last batch back, each lane multiplies its denominators
     // together. A product of `k` of them is `2^(416 - 32 k)` times the
     // product of the differences. Nothing is written to the points here, so
     // a pair that cannot be added this way is met before anything changes.
     suffixes.clear();
-    for group in pairs.chunks(LANES * BLOCK).rev() {
+    for group in pairs.chunks(LANES * block_size).rev() {
         let laid_out = &mut block[..group.len().div_ceil(LANES)];
         for (batch, Batch([x1s, _, x2s, _])) in laid_out.iter_mut().enumerate() {
             for lane in 0..LANES {
@@ -331,7 +344,12 @@ pub(crate) fn add_pairs<V: Lanes>(
     for lane in 1..LANES {
         products[lane] = products[lane - 1] * totals[lane];
     }
-    let Some(inverse) = Option::<Fp>::from(products[LANES - 1].invert()) else {
+    let inverted = if super::VARTIME_INVERSION.load(core::sync::atomic::Ordering::Relaxed) {
+        products[LANES - 1].invert_vartime()
+    } else {
+        Option::<Fp>::from(products[LANES - 1].invert())
+    };
+    let Some(inverse) = inverted else {
         return false;
     };
     let mut inverse = inverse * TWO_48;
@@ -350,7 +368,7 @@ pub(crate) fn add_pairs<V: Lanes>(
 
     // The batches after the one in hand.
     let mut after = batches;
-    for group in pairs.chunks(LANES * BLOCK) {
+    for group in pairs.chunks(LANES * block_size) {
         let laid_out = &mut block[..group.len().div_ceil(LANES)];
         for (batch, Batch([x1s, y1s, x2s, y2s])) in laid_out.iter_mut().enumerate() {
             for lane in 0..LANES {
@@ -439,6 +457,9 @@ pub(crate) fn add_pairs_of_fp(
         testing::Way::ThisCpu => {}
     }
 
+    if LANES_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         let scratch = &mut scratch.avx512ifma;

@@ -65,7 +65,7 @@ mod buckets;
 #[doc(hidden)]
 pub use buckets::{
     BLOCK_OVERRIDE, CHUNK_OVERRIDE, LANES_OFF, LEVELS_HANDED_BACK, LEVELS_IN_LANES,
-    MIN_PAIRS_OVERRIDE, VARTIME_INVERSION, lanes_available,
+    MIN_PAIRS_OVERRIDE, VARTIME_INVERSION, kernel_bench, lanes_available,
 };
 
 #[cfg(feature = "groups")]

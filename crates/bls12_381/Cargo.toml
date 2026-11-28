@@ -69,6 +69,11 @@ harness = false
 required-features = ["groups", "alloc"]
 
 [[bench]]
+name = "kernel"
+harness = false
+required-features = ["groups", "alloc"]
+
+[[bench]]
 name = "hash_to_curve"
 harness = false
 required-features = ["experimental"]

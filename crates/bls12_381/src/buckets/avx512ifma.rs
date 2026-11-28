@@ -423,6 +423,132 @@ fn mul(v: &Vector, rhs: &Vector) -> Vector {
     out
 }
 
+/// Fork only: the kernel's operations by themselves, for timing.
+pub(crate) mod kernel_bench {
+    use alloc::vec::Vec;
+    use core::hint::black_box;
+
+    use super::super::kernel_bench::element;
+    use super::*;
+
+    /// The multiplication as a level calls it: not inlined, and through
+    /// references.
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    #[inline(never)]
+    fn mul_called(v: &Vector, rhs: &Vector) -> Vector {
+        mul(v, rhs)
+    }
+
+    /// Eight elements that depend on `seed`, in lanes.
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    fn lanes_of(seed: u64) -> Vector {
+        let mut words = [[0; LANES]; 6];
+        for lane in 0..LANES {
+            for (word, limb) in words.iter_mut().zip(element(seed + lane as u64).0) {
+                word[lane] = limb;
+            }
+        }
+        from_words(&words)
+    }
+
+    /// The elements of normalized lanes that are below `2p`.
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    fn elements_of(v: &Vector) -> [Fp; LANES] {
+        let words = to_words(&reduce(v, &P));
+        core::array::from_fn(|lane| Fp(core::array::from_fn(|word| words[word][lane])))
+    }
+
+    // A product of lanes below `2p` and lanes below `p` is below `2p`, so a
+    // chain stays within what `mul` asks for.
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    fn mul_chain_enabled(rounds: usize) -> [Fp; LANES] {
+        let (mut x, y) = (black_box(lanes_of(1)), black_box(lanes_of(101)));
+        for _ in 0..rounds {
+            x = mul_called(&x, &y);
+        }
+        elements_of(&x)
+    }
+
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    fn mul_apart_enabled(rounds: usize) -> [Fp; LANES] {
+        let mut x = black_box([lanes_of(1), lanes_of(11), lanes_of(21), lanes_of(31)]);
+        let y = black_box(lanes_of(101));
+        for _ in 0..rounds {
+            for x in &mut x {
+                *x = mul_called(x, &y);
+            }
+        }
+        let mut sums = elements_of(&x[0]);
+        for x in &x[1..] {
+            for (sum, element) in sums.iter_mut().zip(elements_of(x)) {
+                *sum += element;
+            }
+        }
+        sums
+    }
+
+    /// Sixteen batches, each a register's worth of words to a line of the
+    /// cache, as a level lays them out.
+    #[repr(align(64))]
+    struct Block([[Words; 4]; 16]);
+
+    #[target_feature(enable = "avx512f,avx512ifma")]
+    fn convert_enabled(rounds: usize) -> Fp {
+        let mut points: Vec<(Fp, Fp)> = (0..2 * LANES as u64 * 16)
+            .map(|i| (element(2 * i), element(2 * i + 1)))
+            .collect();
+        let mut block = Block([[[[0; LANES]; 6]; 4]; 16]);
+        for _ in 0..rounds {
+            let points = black_box(&mut points[..]);
+            for (batch, [x1s, y1s, x2s, y2s]) in block.0.iter_mut().enumerate() {
+                for lane in 0..LANES {
+                    let first = 2 * (LANES * batch + lane);
+                    let ((x1, y1), (x2, y2)) = (&points[first], &points[first + 1]);
+                    for word in 0..6 {
+                        x1s[word][lane] = x1.0[word];
+                        y1s[word][lane] = y1.0[word];
+                        x2s[word][lane] = x2.0[word];
+                        y2s[word][lane] = y2.0[word];
+                    }
+                }
+            }
+            // The sums of the block are written when all of it has been
+            // read, over the first half of the points.
+            for (batch, [x1, y1, x2, y2]) in block.0.iter().enumerate() {
+                let (x1, y1) = (from_words(x1), from_words(y1));
+                let (x2, y2) = (from_words(x2), from_words(y2));
+                let x3 = to_words(&reduce(&normalize(&add(&x1, &x2)), &P));
+                let y3 = to_words(&reduce(&normalize(&add(&y1, &y2)), &P));
+                for lane in 0..LANES {
+                    points[LANES * batch + lane] = (
+                        Fp(core::array::from_fn(|word| x3[word][lane])),
+                        Fp(core::array::from_fn(|word| y3[word][lane])),
+                    );
+                }
+            }
+        }
+        points.iter().fold(Fp::zero(), |sum, (x, y)| sum + *x + *y)
+    }
+
+    pub(crate) fn mul_chain(rounds: usize) -> Option<[Fp; LANES]> {
+        Cpu::detect()?;
+        // SAFETY: there is a `Cpu`, so the CPU has what the function enables.
+        Some(unsafe { mul_chain_enabled(rounds) })
+    }
+
+    pub(crate) fn mul_apart(rounds: usize) -> Option<[Fp; LANES]> {
+        Cpu::detect()?;
+        // SAFETY: there is a `Cpu`, so the CPU has what the function enables.
+        Some(unsafe { mul_apart_enabled(rounds) })
+    }
+
+    pub(crate) fn convert(rounds: usize) -> Option<Fp> {
+        Cpu::detect()?;
+        // SAFETY: there is a `Cpu`, so the CPU has what the function enables.
+        Some(unsafe { convert_enabled(rounds) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;

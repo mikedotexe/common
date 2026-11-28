@@ -33,6 +33,139 @@ mod avx512ifma;
 mod lanes;
 pub use lanes::{BLOCK_OVERRIDE, LANES_OFF, LEVELS_HANDED_BACK, LEVELS_IN_LANES};
 
+/// Fork only: the operations that a level is made of, each by itself, for
+/// timing. Every function returns a word that depends on all it computed.
+#[doc(hidden)]
+pub mod kernel_bench {
+    use core::hint::black_box;
+
+    use crate::fp::Fp;
+
+    /// An element that depends on `seed` and on nothing else.
+    pub(crate) fn element(seed: u64) -> Fp {
+        // Six words with a small last one are below the modulus.
+        let mut x = Fp::from_raw_unchecked([
+            seed,
+            !seed,
+            seed.rotate_left(17),
+            seed ^ 0x5555_5555_5555_5555,
+            seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            1 + (seed & 0xff),
+        ]);
+        for _ in 0..4 {
+            x = x.square() + Fp::one();
+        }
+        x
+    }
+
+    fn word(element: &Fp) -> u64 {
+        element.0.iter().fold(0, |word, limb| word ^ limb)
+    }
+
+    /// `rounds` multiplications of the field, each of the product before.
+    pub fn fp_mul_chain(rounds: usize) -> u64 {
+        let (mut x, y) = (black_box(element(1)), black_box(element(101)));
+        for _ in 0..rounds {
+            x *= y;
+        }
+        word(&x)
+    }
+
+    /// `4 * rounds` multiplications of the field, in four chains that share
+    /// nothing.
+    pub fn fp_mul_apart(rounds: usize) -> u64 {
+        let mut x = black_box([element(1), element(11), element(21), element(31)]);
+        let y = black_box(element(101));
+        for _ in 0..rounds {
+            for x in &mut x {
+                *x *= y;
+            }
+        }
+        x.iter().fold(0, |sum, x| sum ^ word(x))
+    }
+
+    /// `rounds` inversions of the field in constant time, each of the
+    /// inverse before.
+    pub fn fp_invert_chain(rounds: usize) -> u64 {
+        let mut x = black_box(element(1));
+        for _ in 0..rounds {
+            x = Option::<Fp>::from(x.invert()).expect("the element is not zero");
+        }
+        word(&x)
+    }
+
+    /// `rounds` multiplications in the lanes of AVX-512 IFMA, each of the
+    /// product before. One is eight multiplications of the field. `None` on
+    /// a CPU without the lanes.
+    pub fn lanes_mul_chain(rounds: usize) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let elements = super::avx512ifma::kernel_bench::mul_chain(rounds)?;
+            Some(elements.iter().fold(0, |sum, x| sum ^ word(x)))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = rounds;
+            None
+        }
+    }
+
+    /// Whether `rounds` multiplications in lanes give what the field gives.
+    /// A product in lanes is `2^32` times smaller than the field's.
+    pub fn lanes_mul_agrees(rounds: usize) -> Option<bool> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let lanes = super::avx512ifma::kernel_bench::mul_chain(rounds)?;
+            // The element `2^-32`: the field holds `x` as `x * 2^384`.
+            let shrink = Fp::from_raw_unchecked([0, 0, 0, 0, 0, 1 << 32]);
+            let y = element(101);
+            Some((0..8).all(|lane| {
+                let mut x = element(1 + lane as u64);
+                for _ in 0..rounds {
+                    x = x * y * shrink;
+                }
+                x == lanes[lane]
+            }))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = rounds;
+            None
+        }
+    }
+
+    /// `4 * rounds` multiplications in lanes, in four chains that share
+    /// nothing.
+    pub fn lanes_mul_apart(rounds: usize) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let elements = super::avx512ifma::kernel_bench::mul_apart(rounds)?;
+            Some(elements.iter().fold(0, |sum, x| sum ^ word(x)))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = rounds;
+            None
+        }
+    }
+
+    /// What a level does to its pairs besides the arithmetic, for
+    /// `16 * rounds` batches of eight pairs: lays the four coordinates of
+    /// each pair out, reads them into lanes, and writes two coordinates back
+    /// as the field holds them.
+    pub fn lanes_convert(rounds: usize) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            super::avx512ifma::kernel_bench::convert(rounds).map(|sum| word(&sum))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = rounds;
+            None
+        }
+    }
+}
+
 /// Fork only: whether this CPU adds the pairs of G1 in lanes.
 pub fn lanes_available() -> bool {
     #[cfg(target_arch = "x86_64")]

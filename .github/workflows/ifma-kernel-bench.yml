@@ -1,0 +1,145 @@
+name: The lanes' operations by themselves (fork only)
+
+# Times the operations that one level of the bucket sums of G1 is made of,
+# each by itself, on GitHub-hosted runners: the field's multiplication and
+# inversion, the multiplication in the lanes of AVX-512 IFMA, and what a level
+# does to its pairs besides the arithmetic. This is tooling for the fork the
+# changes are developed in, not part of any change.
+#
+# The commit below this one is the tooling of the bucket-sum measurements,
+# whose second parent is the candidate. This commit adds the subjects that
+# `crates/bls12_381/benches/kernel.rs` times, which `.github/scripts/kernel_knobs.py`
+# writes into the library. The multiplication it times is the candidate's own:
+# the subject calls the function that a level calls.
+#
+# Hosted runners are a mix of CPU models and only some have AVX-512 IFMA, so
+# the job runs several times. Each job runs the harness twice, as two
+# processes, so that what one process measures can be held against another.
+#
+# The `listing` job compiles the candidate as the timings' machines compile
+# it and uploads the assembly, so that a listing made elsewhere can be held
+# against it.
+
+on:
+  push:
+    branches:
+      - bench/bls12-381-ifma-kernel
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ifma-kernel-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  # The second parent of the commit below this one.
+  CANDIDATE: HEAD~1^2
+
+jobs:
+  kernel:
+    name: operations on ${{ matrix.runner }} sample ${{ matrix.sample }}
+    if: github.repository != 'zakura-core/common'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - { runner: ubuntu-24.04-arm, sample: 1 }
+    env:
+      RUNNER_LABEL: ${{ matrix.runner }}
+      SAMPLE: ${{ matrix.sample }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+
+      - name: Describe the machine and the revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          lscpu | tee results/lscpu.txt
+          nproc | tee results/nproc.txt
+          model="$(sed -n 's/^Model name:[[:space:]]*//p' results/lscpu.txt | head -n1)"
+          if grep -qw avx512ifma /proc/cpuinfo; then ifma=true; else ifma=false; fi
+          echo "${ifma}" > results/avx512ifma.txt
+          {
+            echo "candidate $(git log -1 --format='%H %s' "$CANDIDATE")"
+            echo "tooling $(git log -1 --format='%H %s' HEAD)"
+          } | tee results/revisions.txt
+          echo "### Operations on ${RUNNER_LABEL} sample ${SAMPLE}: ${model}, AVX-512 IFMA: ${ifma}" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=operations on ${RUNNER_LABEL} sample ${SAMPLE}::${model}, AVX-512 IFMA: ${ifma}"
+
+      - name: Install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update || rustup show
+          rustc -Vv | tee results/rustc.txt
+
+      - name: Time the operations, twice
+        shell: bash
+        run: |
+          set -euo pipefail
+          for process in 1 2; do
+            cargo bench --locked --package zakura-bls12-381 --bench kernel -- \
+              --json "$GITHUB_WORKSPACE/results/kernel-${process}.json" \
+              --markdown "$GITHUB_WORKSPACE/results/kernel-${process}.md"
+            {
+              echo
+              echo "Process ${process}:"
+              echo
+              cat "results/kernel-${process}.md"
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-${{ matrix.runner }}-sample-${{ matrix.sample }}
+          path: results
+          if-no-files-found: error
+
+  listing:
+    name: The candidate's assembly, compiled here
+    if: github.repository != 'zakura-core/common'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+
+      - name: Compile the candidate's library to assembly
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          rustup toolchain install --no-self-update || rustup show
+          rustc -Vv | tee results/rustc.txt
+          git log -1 --format='%H %s' "$CANDIDATE" | tee results/revision.txt
+          git worktree add --detach "$RUNNER_TEMP/candidate" "$CANDIDATE"
+          cd "$RUNNER_TEMP/candidate"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target-listing" cargo rustc --locked --release \
+            --target x86_64-unknown-linux-gnu -p zakura-bls12-381 --lib -- --emit=asm -C debuginfo=0
+          listing="$(ls "$RUNNER_TEMP"/target-listing/x86_64-unknown-linux-gnu/release/deps/bls12_381-*.s)"
+          cp "$listing" "$GITHUB_WORKSPACE/results/bls12_381.s"
+          sha256sum "$GITHUB_WORKSPACE/results/bls12_381.s" | tee "$GITHUB_WORKSPACE/results/sha256.txt"
+          wc -l "$GITHUB_WORKSPACE/results/bls12_381.s"
+
+      - name: Upload the listing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: listing
+          path: results
+          if-no-files-found: error

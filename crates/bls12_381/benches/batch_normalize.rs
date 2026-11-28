@@ -13,9 +13,11 @@ use bls12_381::{G1Affine, G1Projective};
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 
 /// Batch sizes. One inversion dominates the small ones, which is where the
-/// two paths cross over; the IFMA path works in chunks of eight points.
-const SIZES: [usize; 15] = [
-    1, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 4096, 10000,
+/// two paths cross over; the IFMA path works in chunks of eight points. 11,
+/// 19, 35 and 67 are what a Groth16 batch verifier normalizes for 8, 16, 32
+/// and 64 proofs: one point per proof and three for the verifying key.
+const SIZES: [usize; 19] = [
+    1, 4, 8, 11, 16, 19, 24, 32, 35, 48, 64, 67, 96, 128, 256, 512, 1024, 4096, 10000,
 ];
 
 /// Distinct points whose z-coordinates are not one, with one in sixteen the

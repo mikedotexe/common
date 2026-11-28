@@ -90,7 +90,7 @@ const R: Fp = Fp([
 ]);
 
 /// R2 = 2^(384*2) mod p
-const R2: Fp = Fp([
+pub(crate) const R2: Fp = Fp([
     0xf4df_1f34_1c34_1746,
     0x0a76_e6a6_09d1_04f1,
     0x8de5_476c_4c95_b6d5,

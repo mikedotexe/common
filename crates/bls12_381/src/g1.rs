@@ -868,6 +868,9 @@ impl G1Projective {
 }
 
 #[cfg(target_arch = "x86_64")]
+mod avx512ifma;
+
+#[cfg(target_arch = "x86_64")]
 use crate::x86_64_ifma::{LANES, Vector};
 
 /// Loads one coordinate of up to eight items, one per lane. A lane past the

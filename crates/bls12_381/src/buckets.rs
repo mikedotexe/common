@@ -51,7 +51,11 @@ impl Coordinate for Fp {
     }
 
     fn invert(&self) -> Option<Self> {
-        Fp::invert(self).into()
+        if VARTIME_INVERSION.load(core::sync::atomic::Ordering::Relaxed) {
+            Fp::invert_vartime(self)
+        } else {
+            Fp::invert(self).into()
+        }
     }
 }
 
@@ -68,7 +72,11 @@ impl Coordinate for Fp2 {
     }
 
     fn invert(&self) -> Option<Self> {
-        Fp2::invert(self).into()
+        if VARTIME_INVERSION.load(core::sync::atomic::Ordering::Relaxed) {
+            Fp2::invert_vartime(self)
+        } else {
+            Fp2::invert(self).into()
+        }
     }
 }
 
@@ -91,6 +99,18 @@ pub(crate) trait BucketPoint: Copy {
 /// the memory that the sorted points take.
 const CHUNK: usize = 16384;
 
+/// Fork only: when not zero, used in place of `CHUNK`.
+pub static CHUNK_OVERRIDE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Fork only: when not zero, used in place of `Coordinate::MIN_PAIRS`.
+pub static MIN_PAIRS_OVERRIDE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Fork only: whether to invert in variable time.
+pub static VARTIME_INVERSION: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Adds bases into buckets: `bases[i]` is added to `sums[digits[i] - 1]` if
 /// `digits[i]` is positive, subtracted from `sums[-digits[i] - 1]` if it is
 /// negative, and left out if it is zero.
@@ -110,8 +130,15 @@ pub(crate) fn add_to_buckets_vartime<P: BucketPoint>(
 
     // A chunk has work for every bucket, so it is not smaller than their
     // number.
-    let chunk = CHUNK.max(2 * sums.len());
-    if add_in_affine(sums, bases, digits, chunk, P::Coordinate::MIN_PAIRS).is_none() {
+    let chunk = match CHUNK_OVERRIDE.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => CHUNK.max(2 * sums.len()),
+        forced => forced,
+    };
+    let min_pairs = match MIN_PAIRS_OVERRIDE.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => P::Coordinate::MIN_PAIRS,
+        forced => forced,
+    };
+    if add_in_affine(sums, bases, digits, chunk, min_pairs).is_none() {
         for (base, &digit) in bases.iter().zip(digits) {
             let Some(bucket) = bucket_of(digit) else {
                 continue;

@@ -61,6 +61,9 @@ mod g2;
 
 #[cfg(all(feature = "groups", feature = "alloc"))]
 mod buckets;
+#[cfg(all(feature = "groups", feature = "alloc"))]
+#[doc(hidden)]
+pub use buckets::{CHUNK_OVERRIDE, MIN_PAIRS_OVERRIDE, VARTIME_INVERSION};
 
 #[cfg(feature = "groups")]
 pub use g1::{G1Affine, G1Projective};

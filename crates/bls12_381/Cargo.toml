@@ -58,6 +58,11 @@ name = "hash_to_curve_g2"
 required-features = ["experimental"]
 
 [[bench]]
+name = "avx512_frequency"
+harness = false
+required-features = ["groups"]
+
+[[bench]]
 name = "batch_normalize"
 harness = false
 required-features = ["groups"]

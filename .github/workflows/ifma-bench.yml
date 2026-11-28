@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     env:
       SAMPLE: ${{ matrix.sample }}
     steps:
@@ -89,6 +89,16 @@ jobs:
           CRITERION_HOME="${PWD}/results/default/criterion" \
             cargo bench --locked -p zakura-bls12-381 --bench batch_normalize -- \
             --warm-up-time 1 --measurement-time 3 2>&1 | tee results/default/bench.log
+
+      # Whether IFMA instructions slow down the scalar code after them.
+      - name: Measure the effect of IFMA on scalar code
+        if: steps.cpu.outputs.ifma == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CRITERION_HOME="${PWD}/results/default/criterion" \
+            cargo bench --locked -p zakura-bls12-381 --bench avx512_frequency -- \
+            --warm-up-time 1 --measurement-time 3 2>&1 | tee results/default/frequency.log
 
       - name: Benchmark with target-cpu=native
         if: steps.cpu.outputs.ifma == 'true'
